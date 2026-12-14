@@ -68,13 +68,14 @@ jobs:
               "min_vol24_usd": 50000,       # scan floor: coins below this 24h dollar volume are ignored
               "liquid_q10_usd": 5000,       # at or above both of these a coin counts as "liquid" (the Binance-style floors)
               "liquid_vol24_usd": 300000,
+              "min_mcap_usd": 1000000,      # alerts only for coins with a CoinGecko market cap above this (drops tokenized stocks/ETFs)
               "x_gate_pct": 20.0,           # only coins still within this % above the day's open (00:00 UTC)
               "log_p": 2, "log_v": 2,       # wide trigger that is logged
               "priority": {"p": 5, "v": 2, "oi24h": 10, "oi4h": 10},
               "secondary": {"p": 3, "v": 2, "oi4h": 10, "dist90": -30},
           }
           EVENT_COLS = ["ts_utc", "day", "sym", "price", "open", "pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h",
-                        "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "sent"]
+                        "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "mcap", "sent"]
           MULT = {}
 
 
@@ -251,6 +252,29 @@ jobs:
               return names
 
 
+          def cg_get(url):
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
+                      return json.loads(r.read())
+              except Exception:
+                  return None
+
+
+          def cg_mcap(sym):
+              """Largest CoinGecko market cap among coins with this ticker. 0.0 = no listing (likely a tokenized stock/ETF), None = could not check."""
+              base = sym.replace("_USDT", "")
+              r = cg_get("https://api.coingecko.com/api/v3/search?query=" + urllib.parse.quote(base))
+              if r is None:
+                  return None
+              ids = [c["id"] for c in r.get("coins", []) if str(c.get("symbol", "")).upper() == base.upper()][:5]
+              if not ids:
+                  return 0.0
+              m = cg_get("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=" + ",".join(ids))
+              if m is None:
+                  return None
+              return max([x.get("market_cap") or 0 for x in m] or [0.0])
+
+
           def message(ev, n_today, budget):
               sym = ev["sym"].replace("_USDT", "")
               f = lambda x, fmt="%.1f": (fmt % x) if x is not None else "n/a"
@@ -259,7 +283,8 @@ jobs:
                       f"Price {ev['price']:.6g} = {ev['pct_above_open']:+.1f}% vs day open (00:00 UTC)\n"
                       f"OI 1h {f(ev['oi1h'])}% | 4h {f(ev['oi4h'])}% | 24h {f(ev['oi24h'])}%\n"
                       f"Previous +50% day (120d): {'yes' if ev['prev50'] else 'no'} | vs 90d high {f(ev['dist90'], '%.0f')}% | ADR14 {f(ev['adr14'])}%\n"
-                      f"10m volume ${ev['q10'] / 1000:.1f}k | 24h volume ${ev['vol24'] / 1e6:.2f}M\n"
+                      f"10m volume ${ev['q10'] / 1000:.1f}k | 24h volume ${ev['vol24'] / 1e6:.2f}M | market cap "
+                                f"{('$%.1fM' % (ev['mcap'] / 1e6)) if ev.get('mcap') is not None else 'unchecked'}\n"
                       f"Alert {n_today}/{budget} today\n"
                       f"Chart: https://www.tradingview.com/chart/?symbol=GATEIO:{sym}USDT.P\n"
                       f"Trade page: https://www.gate.com/futures/USDT/{ev['sym']}")
@@ -311,10 +336,21 @@ jobs:
               today = str(now // 86400)
               sent_today = state["sent"].get(today, 0)
               rows = []
+              mc_cache = state.setdefault("mcap", {})
               for e in evs:
                   e["sent"] = 0
+                  e["mcap"] = None
                   state["cool"][e["sym"]] = e["ts"]
-                  if e["rules"] and sent_today < cfg["daily_budget"] and cfg["send"]:
+                  if e["rules"]:
+                      hit = mc_cache.get(e["sym"])
+                      if hit and now - hit[0] < 7 * 86400:
+                          e["mcap"] = hit[1]
+                      else:
+                          e["mcap"] = cg_mcap(e["sym"])
+                          if e["mcap"] is not None:
+                              mc_cache[e["sym"]] = [now, e["mcap"]]
+                  blocked = e["mcap"] is not None and e["mcap"] < cfg["min_mcap_usd"]
+                  if e["rules"] and not blocked and sent_today < cfg["daily_budget"] and cfg["send"]:
                       if telegram(message(e, sent_today + 1, cfg["daily_budget"])):
                           sent_today += 1
                           e["sent"] = 1
@@ -322,8 +358,19 @@ jobs:
               state["sent"] = {k: v for k, v in state["sent"].items() if int(k) >= now // 86400 - 10}
               state["sent"][today] = sent_today
               state["cool"] = {k: v for k, v in state["cool"].items() if now - v < 86400}
+              state["mcap"] = {k: v for k, v in mc_cache.items() if now - v[0] < 7 * 86400}
               if rows:
                   path = f"{LIVE}/events.csv"
+                  if os.path.exists(path):                       # upgrade an older file that lacks a newer column
+                      with open(path) as f:
+                          old = list(csv.DictReader(f))
+                          f.seek(0)
+                          head = f.readline().strip().split(",")
+                      if head != EVENT_COLS:
+                          with open(path, "w", newline="") as f:
+                              wr = csv.DictWriter(f, fieldnames=EVENT_COLS, extrasaction="ignore")
+                              wr.writeheader()
+                              wr.writerows(old)
                   new = not os.path.exists(path)
                   with open(path, "a", newline="") as f:
                       wr = csv.writer(f)
@@ -333,7 +380,7 @@ jobs:
                           wr.writerow([dt.datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M"), e["day"], e["sym"], f"{e['price']:.8g}",
                                        f"{e['open']:.8g}"] + [("" if e.get(k) is None else round(e[k], 3)) for k in
                                                               ("pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h", "prev50", "dist90", "adr14", "taker_lsr")]
-                                      + ["".join(e["rules"]), e["liquid"], e["sent"]])
+                                      + ["".join(e["rules"]), e["liquid"], ("" if e["mcap"] is None else round(e["mcap"])), e["sent"]])
                   with open(f"{LIVE}/state.json", "w") as f:
                       json.dump(state, f)
               log(f"{len(rows)} events logged, {sum(e['sent'] for e in rows)} sent, {sent_today}/{cfg['daily_budget']} today")
