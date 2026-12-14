@@ -81,7 +81,7 @@ jobs:
           EVENT_COLS = ["ts_utc", "day", "sym", "price", "open", "pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h",
                         "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "mcap", "sent",
                         "gate_q10", "gate_vm", "vol24_gate", "venues", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b",
-                        "n_oi", "news_n", "news_top"]
+                        "n_oi", "news_n", "news_top", "ts_eat", "logged_utc", "lag_min"]
           NUM_COLS = ("pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h", "prev50", "dist90", "adr14", "taker_lsr",
                       "gate_q10", "gate_vm", "vol24_gate", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b")
           MULT = {}
@@ -466,6 +466,8 @@ jobs:
           def scan(now):
               cfg = load_cfg()
               state = load_json(f"{LIVE}/state.json", {"cool": {}, "sent": {}})
+              state.setdefault("last_ts", {})        # coin -> candle time of its last logged event (never log the same minute twice)
+              state.setdefault("last_log", {})       # coin -> when its last event was logged
               contracts = get("/futures/usdt/contracts")
               tick = get("/futures/usdt/tickers")
               if not contracts or not tick:
@@ -494,11 +496,12 @@ jobs:
               cooldown = cfg["cooldown_min"] * 60
 
               def work(sym):
+                  # state["cool"] = when an ALERT was last sent for the coin (60 min silence). Logged events without an alert do not block it.
                   if now - state["cool"].get(sym, 0) < cooldown:
                       return None
                   cs = candles(sym, "1m", 100)
                   h = detect(cs, now, cfg) if cs else None
-                  if not h or now - state["cool"].get(sym, 0) < cooldown:
+                  if not h or h["ts"] <= state["last_ts"].get(sym, 0):
                       return None
                   base = norm(sym[:-5])
                   maps = {"G": vol_map(cs)}
@@ -530,6 +533,8 @@ jobs:
                   e["oi24h"] = st.mean(o24) if o24 else None
                   e["n_oi"] = max(len(o4), len(o24))
                   e["rules"] = match_rules(e, cfg)
+                  if not e["rules"] and now - state["last_log"].get(sym, 0) < 600:
+                      return None                  # no rule match: log a coin at most once per 10 minutes
                   e["liquid"] = int(e["q10"] >= cfg["liquid_q10_usd"] and e["vol24"] >= cfg["liquid_vol24_usd"])
                   e["day"] = e["ts"] // 86400
                   return e
@@ -545,7 +550,8 @@ jobs:
                   e["sent"] = 0
                   e["mcap"] = None
                   e["news"] = None
-                  state["cool"][e["sym"]] = e["ts"]
+                  state["last_ts"][e["sym"]] = e["ts"]
+                  state["last_log"][e["sym"]] = now
                   if e["rules"]:
                       hit = mc_cache.get(e["sym"])
                       if hit and now - hit[0] < 7 * 86400:
@@ -560,10 +566,13 @@ jobs:
                       if telegram(message(e, sent_today + 1, cfg["daily_budget"])):
                           sent_today += 1
                           e["sent"] = 1
+                          state["cool"][e["sym"]] = now
+                  e["done_ts"] = int(time.time())          # when the alert went out (or the row was logged)
                   rows.append(e)
               state["sent"] = {k: v for k, v in state["sent"].items() if int(k) >= now // 86400 - 10}
               state["sent"][today] = sent_today
-              state["cool"] = {k: v for k, v in state["cool"].items() if now - v < 86400}
+              for k in ("cool", "last_ts", "last_log"):
+                  state[k] = {a: b for a, b in state[k].items() if now - b < 86400}
               state["mcap"] = {k: v for k, v in mc_cache.items() if now - v[0] < 7 * 86400}
               with open(f"{LIVE}/state.json", "w") as f:
                   json.dump(state, f)
@@ -588,6 +597,9 @@ jobs:
                           d = {"ts_utc": dt.datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M"), "day": e["day"], "sym": e["sym"],
                                "price": f"{e['price']:.8g}", "open": f"{e['open']:.8g}", "rules": "".join(e["rules"]), "liquid": e["liquid"],
                                "mcap": "" if e["mcap"] is None else round(e["mcap"]), "sent": e["sent"], "venues": e.get("venues", ""),
+                               "ts_eat": dt.datetime.fromtimestamp(e["ts"] + 3 * 3600, UTC).strftime("%Y-%m-%d %H:%M"),
+                               "logged_utc": dt.datetime.fromtimestamp(e["done_ts"], UTC).strftime("%H:%M:%S"),
+                               "lag_min": round((e["done_ts"] - (e["ts"] + 60)) / 60, 1),
                                "n_oi": e.get("n_oi", ""), "news_n": "" if e["news"] is None else e["news"][0],
                                "news_top": "" if not e["news"] or not e["news"][1] else e["news"][1][0][:120]}
                           for k in NUM_COLS:
