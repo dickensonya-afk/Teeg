@@ -31,7 +31,8 @@ jobs:
           MODE: ${{ github.event.inputs.mode || (github.event.schedule == '30 5 * * 1' && 'review' || 'scan') }}
         run: |
           python3 - <<'PY'
-          """Early-runner scanner on Gate USDT perpetuals (runs on GitHub Actions every ~5 minutes) + weekly review.
+          """Early-runner scanner v2: Gate USDT perps for price, plus volume from Gate+OKX+Bitget+Binance spot+Upbit and open interest
+          from Gate+OKX+Bitget (own hourly snapshots). Runs on GitHub Actions every ~5 minutes + weekly review.
 
           Trigger  : price up >= P% in 10 min AND the 10-min dollar volume >= V x the average 10-min volume of the prior 60 min.
           Filters  : open interest (Gate contract_stats) and the previous-runner flag, from the research on Binance data.
@@ -53,6 +54,7 @@ jobs:
           import urllib.error
           import urllib.parse
           import urllib.request
+          import xml.etree.ElementTree as ET
           from concurrent.futures import ThreadPoolExecutor
 
           API = "https://api.gateio.ws/api/v4"
@@ -64,10 +66,12 @@ jobs:
               "send": True,                 # set to false to log only
               "daily_budget": 10,           # Telegram alerts per UTC day
               "cooldown_min": 60,           # per coin
-              "min_q10_usd": 500,           # scan floor: minimum 10-minute dollar volume (thin coins are scanned too)
-              "min_vol24_usd": 50000,       # scan floor: coins below this 24h dollar volume are ignored
-              "liquid_q10_usd": 5000,       # at or above both of these a coin counts as "liquid" (the Binance-style floors)
-              "liquid_vol24_usd": 300000,
+              "min_q10_usd": 500,           # alert floor: COMBINED 10-minute dollar volume (all venues)
+              "gate_min_q10_usd": 100,      # first-pass floor on Gate alone, before the other venues are asked
+              "min_vol24_usd": 20000,       # watched if Gate 24h volume >= this ...
+              "min_vol24_comb_usd": 100000, # ... or combined 24h volume (all venues) >= this
+              "liquid_q10_usd": 5000,       # "liquid" = combined 10-min >= this and combined 24h >= the next one
+              "liquid_vol24_usd": 1000000,
               "min_mcap_usd": 1000000,      # alerts only for coins with a CoinGecko market cap above this (drops tokenized stocks/ETFs)
               "x_gate_pct": 20.0,           # only coins still within this % above the day's open (00:00 UTC)
               "log_p": 2, "log_v": 2,       # wide trigger that is logged
@@ -75,7 +79,11 @@ jobs:
               "secondary": {"p": 3, "v": 2, "oi4h": 10, "dist90": -30},
           }
           EVENT_COLS = ["ts_utc", "day", "sym", "price", "open", "pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h",
-                        "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "mcap", "sent"]
+                        "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "mcap", "sent",
+                        "gate_q10", "gate_vm", "vol24_gate", "venues", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b",
+                        "n_oi", "news_n", "news_top"]
+          NUM_COLS = ("pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h", "prev50", "dist90", "adr14", "taker_lsr",
+                      "gate_q10", "gate_vm", "vol24_gate", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b")
           MULT = {}
 
 
@@ -192,7 +200,7 @@ jobs:
                   q10 = sum(vol.get(end - 60 * k, 0.0) for k in range(10))
                   q60 = sum(vol.get(end - 60 * k, 0.0) for k in range(10, 70))
                   vm = q10 / (q60 / 6) if q60 > 0 else (999.0 if q10 > 0 else 0.0)
-                  if p10 >= cfg["log_p"] and vm >= cfg["log_v"] and q10 >= cfg["min_q10_usd"]:
+                  if p10 >= cfg["log_p"] and vm >= cfg["log_v"] and q10 >= cfg["gate_min_q10_usd"]:
                       hit = dict(ts=end, price=b, p10=p10, vm=vm, q10=q10)   # keep the latest firing minute
               return hit
 
@@ -216,6 +224,161 @@ jobs:
                       if len(rows) > k:
                           out[key] = (rows[-1][1] / rows[-1 - k][1] - 1) * 100
               return out
+
+
+          # ---- other venues (volume and open interest) -------------------------------------------------
+          def jget(url, tries=2, timeout=20):
+              for i in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+                          return json.loads(r.read())
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429:
+                          time.sleep(2 * (i + 1))
+                          continue
+                      if e.code in (400, 404):
+                          return None
+                      time.sleep(1)
+                  except Exception:
+                      time.sleep(1)
+              return None
+
+
+          def norm(b):
+              """Venue ticker -> common base: strip 1000/10000/1M style multipliers (1INCH stays 1INCH)."""
+              b = str(b).upper()
+              for p in ("1000000", "10000", "1000", "1M"):
+                  if b.startswith(p) and len(b) > len(p) and not b[len(p)].isdigit():
+                      return b[len(p):]
+              return b
+
+
+          def fetch_venues():
+              """24h dollar volume, open interest (base coin) and symbol per normalised base, for each venue. Failures leave that venue empty."""
+              V = {"okx": {}, "bg": {}, "bn": {}, "up": {}, "krw": None}
+              r = jget("https://www.okx.com/api/v5/market/tickers?instType=SWAP")
+              for x in (r or {}).get("data", []) or []:
+                  i = str(x.get("instId", ""))
+                  if i.endswith("-USDT-SWAP"):
+                      v = (fnum(x.get("volCcy24h")) or 0) * (fnum(x.get("last")) or 0)
+                      V["okx"].setdefault(norm(i.split("-")[0]), {"inst": i, "vol": v, "oi": None})
+              r = jget("https://www.okx.com/api/v5/public/open-interest?instType=SWAP")
+              for x in (r or {}).get("data", []) or []:
+                  i = str(x.get("instId", ""))
+                  b = norm(i.split("-")[0])
+                  if i.endswith("-USDT-SWAP") and b in V["okx"]:
+                      V["okx"][b]["oi"] = fnum(x.get("oiCcy"))
+              r = jget("https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES")
+              for x in (r or {}).get("data", []) or []:
+                  s_ = str(x.get("symbol", ""))
+                  if s_.endswith("USDT"):
+                      v = fnum(x.get("usdtVolume")) or fnum(x.get("quoteVolume")) or 0
+                      V["bg"].setdefault(norm(s_[:-4]), {"sym": s_, "vol": v, "oi": fnum(x.get("holdingAmount"))})
+              r = jget("https://data-api.binance.vision/api/v3/ticker/24hr", timeout=40)
+              for x in r or []:
+                  s_ = str(x.get("symbol", ""))
+                  if s_.endswith("USDT") and not s_.endswith(("UPUSDT", "DOWNUSDT")):
+                      V["bn"].setdefault(norm(s_[:-4]), {"sym": s_, "vol": fnum(x.get("quoteVolume")) or 0})
+              r = jget("https://api.upbit.com/v1/ticker/all?quote_currencies=KRW")
+              for x in r or []:
+                  m = str(x.get("market", ""))
+                  if m == "KRW-USDT":
+                      V["krw"] = fnum(x.get("trade_price"))
+              if V["krw"]:
+                  for x in r or []:
+                      m = str(x.get("market", ""))
+                      if m.startswith("KRW-") and m != "KRW-USDT":
+                          V["up"].setdefault(norm(m[4:]), {"market": m, "vol": (fnum(x.get("acc_trade_price_24h")) or 0) / V["krw"]})
+              return V
+
+
+          def vol24_combined(V, base, gate_vol):
+              tot = gate_vol
+              for k in ("okx", "bg", "bn", "up"):
+                  tot += V[k].get(base, {}).get("vol", 0) or 0
+              return tot
+
+
+          def okx_vol(V, base):
+              r = jget(f"https://www.okx.com/api/v5/market/candles?instId={V['okx'][base]['inst']}&bar=1m&limit=100")
+              return {int(x[0]) // 1000 // 60 * 60: float(x[7]) for x in (r or {}).get("data", []) or []} or None
+
+
+          def bg_vol(V, base):
+              r = jget(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={V['bg'][base]['sym']}&productType=USDT-FUTURES&granularity=1m&limit=100")
+              return {int(x[0]) // 1000 // 60 * 60: float(x[6]) for x in (r or {}).get("data", []) or []} or None
+
+
+          def bn_vol(V, base):
+              r = jget(f"https://data-api.binance.vision/api/v3/klines?symbol={V['bn'][base]['sym']}&interval=1m&limit=100")
+              return {int(x[0]) // 1000 // 60 * 60: float(x[7]) for x in r or []} or None
+
+
+          def up_vol(V, base):
+              r = jget(f"https://api.upbit.com/v1/candles/minutes/1?market={V['up'][base]['market']}&count=100")
+              out = {}
+              for x in r or []:
+                  t = int(dt.datetime.strptime(x["candle_date_time_utc"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC).timestamp())
+                  out[t] = (fnum(x.get("candle_acc_trade_price")) or 0) / V["krw"]
+              return out or None
+
+
+          VENUE_FN = (("O", "okx", okx_vol), ("B", "bg", bg_vol), ("S", "bn", bn_vol), ("U", "up", up_vol))
+
+
+          def vol_map(cs):
+              return {c[0]: c[5] for c in cs}
+
+
+          def combined_vol(maps, end):
+              """10-min volume ending at minute `end`, the average 10-min volume of the 60 min before it, and their ratio, summed over venues."""
+              q10 = sum(m.get(end - 60 * k, 0.0) for m in maps.values() for k in range(10))
+              q60 = sum(m.get(end - 60 * k, 0.0) for m in maps.values() for k in range(10, 70))
+              vm = q10 / (q60 / 6) if q60 > 0 else (999.0 if q10 > 0 else 0.0)
+              return q10, vm
+
+
+          def oi_snapshot_now(V, bases):
+              return {"okx": {b: V["okx"][b]["oi"] for b in bases if b in V["okx"] and V["okx"][b].get("oi")},
+                      "bg": {b: V["bg"][b]["oi"] for b in bases if b in V["bg"] and V["bg"][b].get("oi")}}
+
+
+          def update_snaps(V, bases, now):
+              path = f"{LIVE}/oi_snap.json"
+              snaps = [s_ for s_ in load_json(path, {"snaps": []}).get("snaps", []) if now - s_["t"] <= 26 * 3600]
+              if not snaps or now - snaps[-1]["t"] >= 55 * 60:
+                  cur = oi_snapshot_now(V, bases)
+                  cur = {k: {b: float("%.6g" % v) for b, v in d.items()} for k, d in cur.items()}
+                  snaps.append({"t": now, **cur})
+                  with open(path, "w") as f:
+                      json.dump({"snaps": snaps}, f, separators=(",", ":"))
+              return snaps
+
+
+          def venue_oi_change(snaps, key, base, cur, now, minutes, tol):
+              if not cur:
+                  return None
+              best = None
+              for s_ in snaps:
+                  if base in s_.get(key, {}):
+                      d = abs(now - s_["t"] - minutes * 60)
+                      if d <= tol and (best is None or d < best[0]):
+                          best = (d, s_[key][base])
+              if not best or best[1] <= 0:
+                  return None
+              return (cur / best[1] - 1) * 100
+
+
+          def news(base):
+              """(headline count in the last 24h, top headlines) from Google News RSS; None if it could not be fetched."""
+              url = "https://news.google.com/rss/search?q=" + urllib.parse.quote(f'"{base}" crypto when:1d') + "&hl=en-US&gl=US&ceid=US:en"
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as r:
+                      root = ET.fromstring(r.read())
+                  titles = [(i.findtext("title") or "").strip() for i in root.iter("item")]
+                  return len(titles), titles[:2]
+              except Exception:
+                  return None
 
 
           def enrich(sym, ev, now):
@@ -277,14 +440,23 @@ jobs:
 
           def message(ev, n_today, budget):
               sym = ev["sym"].replace("_USDT", "")
-              f = lambda x, fmt="%.1f": (fmt % x) if x is not None else "n/a"
+              f = lambda x, fmt="%.0f": (fmt % x) if x is not None else "-"
               thin = "" if ev["liquid"] else "THIN COIN: low volume, expect wide spreads and slippage\n"
+              nw = ev.get("news")
+              if nw is None:
+                  news_line = "News (24h): unchecked"
+              elif nw[0] == 0:
+                  news_line = "News (24h): none found"
+              else:
+                  news_line = f"News (24h): {nw[0]} headline(s): " + " | ".join(t[:90] for t in nw[1])
               return (f"[rule {','.join(ev['rules'])}] {sym} +{ev['p10']:.1f}% in 10 min, volume x{ev['vm']:.1f}  (validation week, not advice)\n{thin}"
                       f"Price {ev['price']:.6g} = {ev['pct_above_open']:+.1f}% vs day open (00:00 UTC)\n"
-                      f"OI 1h {f(ev['oi1h'])}% | 4h {f(ev['oi4h'])}% | 24h {f(ev['oi24h'])}%\n"
-                      f"Previous +50% day (120d): {'yes' if ev['prev50'] else 'no'} | vs 90d high {f(ev['dist90'], '%.0f')}% | ADR14 {f(ev['adr14'])}%\n"
-                      f"10m volume ${ev['q10'] / 1000:.1f}k | 24h volume ${ev['vol24'] / 1e6:.2f}M | market cap "
-                                f"{('$%.1fM' % (ev['mcap'] / 1e6)) if ev.get('mcap') is not None else 'unchecked'}\n"
+                      f"OI 4h {f(ev['oi4h'], '%.1f')}% | 24h {f(ev['oi24h'], '%.1f')}% (venues averaged: {ev.get('n_oi', 1)}; "
+                      f"Gate {f(ev.get('oi4h_g'))}/OKX {f(ev.get('oi4h_o'))}/Bitget {f(ev.get('oi4h_b'))} for 4h)\n"
+                      f"Previous +50% day (120d): {'yes' if ev['prev50'] else 'no'} | vs 90d high {f(ev['dist90'])}% | ADR14 {f(ev['adr14'], '%.1f')}%\n"
+                      f"10m volume ${ev['q10'] / 1000:.1f}k across {ev.get('venues', 'G')} (Gate alone ${ev.get('gate_q10', 0) / 1000:.1f}k) | "
+                      f"24h ${ev['vol24'] / 1e6:.2f}M | market cap {('$%.1fM' % (ev['mcap'] / 1e6)) if ev.get('mcap') is not None else 'unchecked'}\n"
+                      f"{news_line}\n"
                       f"Alert {n_today}/{budget} today\n"
                       f"Chart: https://www.tradingview.com/chart/?symbol=GATEIO:{sym}USDT.P\n"
                       f"Trade page: https://www.gate.com/futures/USDT/{ev['sym']}")
@@ -305,13 +477,20 @@ jobs:
                   if n.endswith("_USDT") and not c.get("in_delisting") and c.get("status", "trading") == "trading":
                       live.add(n)
                       MULT[n] = fnum(c.get("quanto_multiplier"), 1.0) or 1.0
-              vol24 = {}
+              V = fetch_venues()
+              log("venues: " + ", ".join(f"{k} {len(V[k])}" for k in ("okx", "bg", "bn", "up")))
+              vol24, gvol = {}, {}
               for t in tick:
+                  n = t.get("contract")
+                  if n not in live:
+                      continue
                   v = fnum(t.get("volume_24h_quote")) or fnum(t.get("volume_24h_settle")) or 0.0
-                  if t.get("contract") in live and v >= cfg["min_vol24_usd"]:
-                      vol24[t["contract"]] = v
+                  comb = vol24_combined(V, norm(n[:-5]), v)
+                  if v >= cfg["min_vol24_usd"] or comb >= cfg["min_vol24_comb_usd"]:
+                      vol24[n], gvol[n] = comb, v
               syms = sorted(vol24)
-              log(f"{len(live)} live contracts, {len(syms)} above the volume floor")
+              log(f"{len(live)} live contracts, {len(syms)} watched")
+              snaps = update_snaps(V, [norm(n[:-5]) for n in syms], now)
               cooldown = cfg["cooldown_min"] * 60
 
               def work(sym):
@@ -321,10 +500,35 @@ jobs:
                   h = detect(cs, now, cfg) if cs else None
                   if not h or now - state["cool"].get(sym, 0) < cooldown:
                       return None
-                  h.update(sym=sym, vol24=vol24[sym])
+                  base = norm(sym[:-5])
+                  maps = {"G": vol_map(cs)}
+                  for code, key, fn in VENUE_FN:
+                      if base in V[key]:
+                          m = fn(V, base)
+                          if m:
+                              maps[code] = m
+                  q10, vm = combined_vol(maps, h["ts"])
+                  h.update(sym=sym, vol24=vol24[sym], vol24_gate=gvol[sym], gate_q10=h["q10"], gate_vm=h["vm"], q10=q10, vm=vm,
+                           venues="".join(sorted(maps)))
+                  if q10 < cfg["min_q10_usd"] or vm < cfg["log_v"]:
+                      return None
                   e = enrich(sym, h, now)
                   if not e or e["pct_above_open"] > cfg["x_gate_pct"]:
                       return None
+                  oi4 = [e["oi4h"]]
+                  oi24 = [e["oi24h"]]
+                  e["oi4h_g"], e["oi24h_g"] = e["oi4h"], e["oi24h"]
+                  for key, tag in (("okx", "o"), ("bg", "b")):
+                      cur = V[key].get(base, {}).get("oi")
+                      e["oi4h_" + tag] = venue_oi_change(snaps, key, base, cur, now, 240, 45 * 60)
+                      e["oi24h_" + tag] = venue_oi_change(snaps, key, base, cur, now, 1440, 3 * 3600)
+                      oi4.append(e["oi4h_" + tag])
+                      oi24.append(e["oi24h_" + tag])
+                  o4 = [x for x in oi4 if x is not None]
+                  o24 = [x for x in oi24 if x is not None]
+                  e["oi4h"] = st.mean(o4) if o4 else None
+                  e["oi24h"] = st.mean(o24) if o24 else None
+                  e["n_oi"] = max(len(o4), len(o24))
                   e["rules"] = match_rules(e, cfg)
                   e["liquid"] = int(e["q10"] >= cfg["liquid_q10_usd"] and e["vol24"] >= cfg["liquid_vol24_usd"])
                   e["day"] = e["ts"] // 86400
@@ -340,6 +544,7 @@ jobs:
               for e in evs:
                   e["sent"] = 0
                   e["mcap"] = None
+                  e["news"] = None
                   state["cool"][e["sym"]] = e["ts"]
                   if e["rules"]:
                       hit = mc_cache.get(e["sym"])
@@ -349,6 +554,7 @@ jobs:
                           e["mcap"] = cg_mcap(e["sym"])
                           if e["mcap"] is not None:
                               mc_cache[e["sym"]] = [now, e["mcap"]]
+                      e["news"] = news(norm(e["sym"][:-5]))
                   blocked = e["mcap"] is not None and e["mcap"] < cfg["min_mcap_usd"]
                   if e["rules"] and not blocked and sent_today < cfg["daily_budget"] and cfg["send"]:
                       if telegram(message(e, sent_today + 1, cfg["daily_budget"])):
@@ -359,9 +565,11 @@ jobs:
               state["sent"][today] = sent_today
               state["cool"] = {k: v for k, v in state["cool"].items() if now - v < 86400}
               state["mcap"] = {k: v for k, v in mc_cache.items() if now - v[0] < 7 * 86400}
+              with open(f"{LIVE}/state.json", "w") as f:
+                  json.dump(state, f)
               if rows:
                   path = f"{LIVE}/events.csv"
-                  if os.path.exists(path):                       # upgrade an older file that lacks a newer column
+                  if os.path.exists(path):                       # upgrade an older file that lacks newer columns
                       with open(path) as f:
                           old = list(csv.DictReader(f))
                           f.seek(0)
@@ -373,17 +581,20 @@ jobs:
                               wr.writerows(old)
                   new = not os.path.exists(path)
                   with open(path, "a", newline="") as f:
-                      wr = csv.writer(f)
+                      wr = csv.DictWriter(f, fieldnames=EVENT_COLS, extrasaction="ignore")
                       if new:
-                          wr.writerow(EVENT_COLS)
+                          wr.writeheader()
                       for e in rows:
-                          wr.writerow([dt.datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M"), e["day"], e["sym"], f"{e['price']:.8g}",
-                                       f"{e['open']:.8g}"] + [("" if e.get(k) is None else round(e[k], 3)) for k in
-                                                              ("pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h", "prev50", "dist90", "adr14", "taker_lsr")]
-                                      + ["".join(e["rules"]), e["liquid"], ("" if e["mcap"] is None else round(e["mcap"])), e["sent"]])
-                  with open(f"{LIVE}/state.json", "w") as f:
-                      json.dump(state, f)
+                          d = {"ts_utc": dt.datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M"), "day": e["day"], "sym": e["sym"],
+                               "price": f"{e['price']:.8g}", "open": f"{e['open']:.8g}", "rules": "".join(e["rules"]), "liquid": e["liquid"],
+                               "mcap": "" if e["mcap"] is None else round(e["mcap"]), "sent": e["sent"], "venues": e.get("venues", ""),
+                               "n_oi": e.get("n_oi", ""), "news_n": "" if e["news"] is None else e["news"][0],
+                               "news_top": "" if not e["news"] or not e["news"][1] else e["news"][1][0][:120]}
+                          for k in NUM_COLS:
+                              d[k] = "" if e.get(k) is None else round(e[k], 3)
+                          wr.writerow(d)
               log(f"{len(rows)} events logged, {sum(e['sent'] for e in rows)} sent, {sent_today}/{cfg['daily_budget']} today")
+              return rows
 
 
           # ---- weekly review ---------------------------------------------------------------------------
@@ -457,6 +668,14 @@ jobs:
                                 ("  of which liquid coins", [r for r in week if r["sent"] == "1" and r.get("liquid") == "1"]),
                                 ("  of which THIN coins", [r for r in week if r["sent"] == "1" and r.get("liquid") == "0"])):
                   L.append(f"  {name:28s}{len(sel) / 7:5.1f}/day  {rate(sel)}")
+              L.append("  by combined 10-minute volume (rule matches only):")
+              for name, lo, hi in (("< $2k", 0, 2000), ("$2k-5k", 2000, 5000), ("$5k-20k", 5000, 20000), ("> $20k", 20000, 1e18)):
+                  sel = [r for r in week if r["rules"] and lo <= (fnum(r["q10"], 0) or 0) < hi]
+                  L.append(f"    {name:10s}{len(sel) / 7:5.1f}/day  {rate(sel)}")
+              sel = [r for r in week if r["rules"] and (r.get("news_n") or "") not in ("", "0")]
+              L.append(f"  with news in 24h:         {len(sel) / 7:5.1f}/day  {rate(sel)}")
+              sel = [r for r in week if r["rules"] and (r.get("news_n") or "") == "0"]
+              L.append(f"  no news found:            {len(sel) / 7:5.1f}/day  {rate(sel)}")
               L.append("")
               # BTC tag and market-wide flag
               btc = {c[0]: (c[4] / c[1] - 1) * 100 for c in candles("BTC_USDT", "1d", 9)}
@@ -474,7 +693,7 @@ jobs:
               L.append("")
               # missed runners: contracts whose daily high reached +100% of the open this week
               tick = get("/futures/usdt/tickers") or []
-              syms = [t["contract"] for t in tick if t.get("contract", "").endswith("_USDT") and (fnum(t.get("volume_24h_quote")) or 0) >= cfg["min_vol24_usd"]]
+              syms = [t["contract"] for t in tick if t.get("contract", "").endswith("_USDT") and (fnum(t.get("volume_24h_quote")) or 0) >= cfg["min_vol24_usd"]]   # Gate-liquid coins only
 
               def daily(sym):
                   return sym, candles(sym, "1d", 9)
@@ -524,12 +743,25 @@ jobs:
 
 
           def selftest(now):
+              L = []
               tick = get("/futures/usdt/tickers")
               cs = get("/futures/usdt/contract_stats", {"contract": "BTC_USDT", "interval": "1h", "limit": 30})
-              log(f"Gate tickers: {len(tick or [])} contracts; BTC contract_stats rows: {len(cs or [])}; sample: {(cs or [None])[-1]}")
-              ok = telegram("Scanner test: Telegram is connected. Gate data reachable: %s (%d contracts), open interest rows: %d."
-                            % ("yes" if tick else "NO", len(tick or []), len(cs or [])))
-              log(f"Telegram test sent: {ok}")
+              L.append(f"Gate: tickers {len(tick or [])}, OI rows {len(cs or [])}")
+              V = fetch_venues()
+              for k, nm in (("okx", "OKX"), ("bg", "Bitget"), ("bn", "Binance spot"), ("up", "Upbit")):
+                  L.append(f"{nm}: {len(V[k])} coins" + (f", with OI {sum(1 for v in V[k].values() if v.get('oi'))}" if k in ("okx", "bg") else ""))
+              L.append(f"Upbit KRW/USDT rate: {V['krw']}")
+              for code, key, fn in VENUE_FN:
+                  m = fn(V, "SOL") if "SOL" in V[key] else None
+                  L.append(f"1m candles {key} SOL: {len(m) if m else 'FAILED'}" + (f" (last minute ${list(m.values())[0]:,.0f})" if m else ""))
+              nw = news("SOL")
+              L.append("News RSS: " + (f"{nw[0]} headlines" if nw else "FAILED"))
+              mc = cg_mcap("SOL_USDT")
+              L.append("CoinGecko SOL mcap: " + (f"${mc / 1e9:.1f}B" if mc else "FAILED"))
+              rows = scan(now)
+              L.append(f"Full scan ran: {len(rows or [])} events" + (f"; first: {rows[0]['sym']} q10 ${rows[0]['q10']:.0f} venues {rows[0].get('venues')}" if rows else ""))
+              log("\n".join(L))
+              telegram("Scanner v2 test\n" + "\n".join(L))
 
 
           def main():
