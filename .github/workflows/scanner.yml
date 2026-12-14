@@ -2,16 +2,16 @@ name: early-runner-scanner
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
-    - cron: "30 5 * * 1"
+    - cron: "7 * * * *"        # backup restart only; the real scanning loop runs inside one long run
   workflow_dispatch:
     inputs:
       mode:
-        description: "scan, review or test"
-        default: "test"
+        description: "loop (default, continuous), scan, review or test"
+        default: "loop"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: scanner
@@ -20,7 +20,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +28,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
-          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '30 5 * * 1' && 'review' || 'scan') }}
+          MODE: ${{ github.event.inputs.mode || 'loop' }}
         run: |
           python3 - <<'PY'
           """Early-runner scanner v2: Gate USDT perps for price, plus volume from Gate+OKX+Bitget+Binance spot+Upbit and open interest
@@ -764,11 +764,66 @@ jobs:
               telegram("Scanner v2 test\n" + "\n".join(L))
 
 
+          LOOP_SECONDS = 335 * 60          # one run keeps scanning this long, then starts the next run itself
+
+
+          def git_save(msg="scanner update"):
+              import subprocess
+
+              def run(*a):
+                  return subprocess.run(a, capture_output=True, text=True)
+              try:
+                  run("git", "config", "user.name", "github-actions")
+                  run("git", "config", "user.email", "github-actions@users.noreply.github.com")
+                  run("git", "add", "-A", LIVE)
+                  if run("git", "diff", "--cached", "--quiet").returncode == 0:
+                      return
+                  run("git", "commit", "-q", "-m", msg)
+                  for _ in range(3):
+                      if run("git", "pull", "--rebase", "-q").returncode == 0 and run("git", "push", "-q").returncode == 0:
+                          break
+                      time.sleep(4)
+              except Exception as e:
+                  log(f"git save failed: {type(e).__name__}")
+
+
+          def loop(now0):
+              """Scan every 5 minutes for ~5.5 hours (GitHub's own 5-minute schedule did not fire), saving logs after each scan."""
+              deadline = now0 + LOOP_SECONDS
+              n = 0
+              while True:
+                  now = int(time.time())
+                  try:
+                      scan(now)
+                      d = dt.datetime.fromtimestamp(now, UTC)
+                      state = load_json(f"{LIVE}/state.json", {"cool": {}, "sent": {}})
+                      today = str(now // 86400)
+                      if d.weekday() == 0 and (d.hour, d.minute) >= (5, 30) and state.get("review_day") != today:
+                          state["review_day"] = today
+                          with open(f"{LIVE}/state.json", "w") as f:
+                              json.dump(state, f)
+                          review(now)
+                  except Exception:
+                      log("ERROR in scan cycle\n" + traceback.format_exc())
+                      os.makedirs(LIVE, exist_ok=True)
+                      with open(f"{LIVE}/last_error.txt", "w") as f:
+                          f.write(traceback.format_exc())
+                  git_save()
+                  n += 1
+                  nxt = (int(time.time()) // 300 + 1) * 300 + 20
+                  if nxt + 90 > deadline:
+                      break
+                  time.sleep(max(1, nxt - time.time()))
+              log(f"loop finished after {n} scans")
+              with open("/tmp/loop_ok", "w") as f:
+                  f.write("ok")
+
+
           def main():
               mode = os.environ.get("MODE", "scan")
               now = int(time.time())
               try:
-                  {"review": review, "test": selftest}.get(mode, scan)(now)
+                  {"review": review, "test": selftest, "loop": loop}.get(mode, scan)(now)
               except Exception:
                   log("ERROR\n" + traceback.format_exc())
                   os.makedirs(LIVE, exist_ok=True)
@@ -782,6 +837,7 @@ jobs:
           PY
 
       - name: Save logs
+        if: always()
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
@@ -791,3 +847,10 @@ jobs:
             git commit -m "scanner update"
             for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 4; done
           fi
+
+      - name: Start the next loop
+        if: always() && (github.event.inputs.mode || 'loop') == 'loop'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f /tmp/loop_ok ]; then gh workflow run scanner.yml -f mode=loop; else echo "loop did not finish normally (cancelled or failed); not restarting"; fi
