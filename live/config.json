@@ -1,0 +1,24 @@
+{
+  "send": true,
+  "daily_budget": 10,
+  "cooldown_min": 60,
+  "min_q10_usd": 500,
+  "min_vol24_usd": 50000,
+  "liquid_q10_usd": 5000,
+  "liquid_vol24_usd": 300000,
+  "x_gate_pct": 20.0,
+  "log_p": 2,
+  "log_v": 2,
+  "priority": {
+    "p": 5,
+    "v": 2,
+    "oi24h": 10,
+    "oi4h": 10
+  },
+  "secondary": {
+    "p": 3,
+    "v": 2,
+    "oi4h": 10,
+    "dist90": -30
+  }
+}
