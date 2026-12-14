@@ -1,0 +1,35 @@
+WEEKLY REVIEW to 2026-12-14 (UTC). Nothing was changed; this is a recommendation report only.
+
+Events logged (wide trigger P>=2 V>=2): 22 = 3/day. Telegram alerts sent: 1 = 0.1/day.
+
+Hit rates (peak within 24h after the alert, measured from the day's open):
+  all wide events:          3.1/day  no labelled outcomes yet
+  rule A (P5V2+prev run+OI24h)  0.1/day  no labelled outcomes yet
+  rule B (P5V2+prev run+OI4h)   0.0/day  no labelled outcomes yet
+  rule C (P3V2+OI4h+dist90)     0.0/day  no labelled outcomes yet
+  sent to Telegram              0.1/day  no labelled outcomes yet
+    of which liquid coins       0.1/day  no labelled outcomes yet
+    of which THIN coins         0.0/day  no labelled outcomes yet
+  by combined 10-minute volume (rule matches only):
+    < $2k       0.0/day  no labelled outcomes yet
+    $2k-5k      0.0/day  no labelled outcomes yet
+    $5k-20k     0.0/day  no labelled outcomes yet
+    > $20k      0.1/day  no labelled outcomes yet
+  with news in 24h:           0.1/day  no labelled outcomes yet
+  no news found:              0.0/day  no labelled outcomes yet
+
+Per day: events / sent / BTC move / market-wide flag (events > 2x the weekly median)
+  Mon 12-14:   22 /  1 / BTC -1.5%
+
+Coins that reached +100% from the day's open this week: 5; alerted on Telegram early: 0; missed: 5
+  SNXX      12-08  peak +788%  no trigger fired early (one-candle jump or below the volume floor)
+  AT        12-11  peak +308%  no trigger fired early (one-candle jump or below the volume floor)
+  IOTX      12-09  peak +156%  no trigger fired early (one-candle jump or below the volume floor)
+  EDEN      12-08  peak +139%  no trigger fired early (one-candle jump or below the volume floor)
+  ZETA      12-08  peak +135%  no trigger fired early (one-candle jump or below the volume floor)
+
+Worst Telegram alerts (lowest 24h peak vs open):
+
+Suggested retune (recommendation only):
+  - Rules A/B/C fired only 0.1/day: consider P4 or OI 5% (watch the hit rates).
+  - Gate OI and Binance OI differ; compare the OI columns of caught vs missed runners above before touching any threshold.
