@@ -1,6 +1,6 @@
 {
   "send": true,
-  "daily_budget": 10,
+  "daily_budget": 20,
   "cooldown_min": 60,
   "min_q10_usd": 500,
   "min_vol24_usd": 50000,
