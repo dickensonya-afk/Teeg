@@ -23,6 +23,9 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # a queued run must start from the latest commit, not the one that existed when it was queued
+          fetch-depth: 0
 
       - name: Run scanner
         env:
@@ -30,6 +33,7 @@ jobs:
           TG_CHAT: ${{ secrets.TG_CHAT }}
           MODE: ${{ github.event.inputs.mode || 'loop' }}
         run: |
+          git pull --rebase -q || true
           python3 - <<'PY'
           """Early-runner scanner v2: Gate USDT perps for price, plus volume from Gate+OKX+Bitget+Binance spot+Upbit and open interest
           from Gate+OKX+Bitget (own hourly snapshots). Runs on GitHub Actions every ~5 minutes + weekly review.
@@ -81,7 +85,7 @@ jobs:
           EVENT_COLS = ["ts_utc", "day", "sym", "price", "open", "pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h",
                         "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "mcap", "sent",
                         "gate_q10", "gate_vm", "vol24_gate", "venues", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b",
-                        "n_oi", "news_n", "news_top", "ts_eat", "logged_utc", "lag_min"]
+                        "n_oi", "news_n", "news_top", "ts_eat", "logged_utc", "lag_min", "send_status", "send_error"]
           NUM_COLS = ("pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h", "prev50", "dist90", "adr14", "taker_lsr",
                       "gate_q10", "gate_vm", "vol24_gate", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b")
           MULT = {}
@@ -138,18 +142,33 @@ jobs:
               return cfg
 
 
-          def telegram(text):
+          LAST_TG_ERROR = ""
+
+
+          def telegram(text, tries=3):
+              """Send a Telegram message, retrying briefly. Returns True on success; the reason for a failure is left in LAST_TG_ERROR."""
+              global LAST_TG_ERROR
               token, chat = os.environ.get("TG_TOKEN", ""), os.environ.get("TG_CHAT", "")
               if not token or not chat:
+                  LAST_TG_ERROR = "secrets not set"
                   log("Telegram secrets not set; message not sent")
                   return False
-              try:
-                  data = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
-                  with urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=20) as r:
-                      return r.status == 200
-              except Exception as e:
-                  log(f"Telegram failed: {type(e).__name__}")
-                  return False
+              for i in range(tries):
+                  try:
+                      data = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
+                      with urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=20) as r:
+                          if r.status == 200:
+                              LAST_TG_ERROR = ""
+                              return True
+                          LAST_TG_ERROR = f"HTTP {r.status}"
+                  except urllib.error.HTTPError as e:
+                      LAST_TG_ERROR = f"HTTP {e.code}"
+                  except Exception as e:
+                      LAST_TG_ERROR = type(e).__name__
+                  log(f"Telegram failed (try {i + 1}/{tries}): {LAST_TG_ERROR}")
+                  if i < tries - 1:
+                      time.sleep(2 * (i + 1))
+              return False
 
 
           # ---- data ------------------------------------------------------------------------------------
@@ -462,6 +481,23 @@ jobs:
                       f"Trade page: https://www.gate.com/futures/USDT/{ev['sym']}")
 
 
+          def mark_sent(ts_utc, sym, status):
+              path = f"{LIVE}/events.csv"
+              try:
+                  with open(path) as f:
+                      rows = list(csv.DictReader(f))
+                  for r in rows:
+                      if r["ts_utc"] == ts_utc and r["sym"] == sym:
+                          r["sent"] = "1"
+                          r["send_status"] = status
+                  with open(path, "w", newline="") as f:
+                      wr = csv.DictWriter(f, fieldnames=EVENT_COLS, extrasaction="ignore")
+                      wr.writeheader()
+                      wr.writerows(rows)
+              except Exception as ex:
+                  log(f"could not mark {sym} as sent: {type(ex).__name__}")
+
+
           # ---- scan ------------------------------------------------------------------------------------
           def scan(now):
               cfg = load_cfg()
@@ -544,6 +580,19 @@ jobs:
               evs.sort(key=lambda e: (0 if e["rules"] else 1, 0 if e["liquid"] else 1, e["ts"]))
               today = str(now // 86400)
               sent_today = state["sent"].get(today, 0)
+              pend = state.setdefault("pending", {})
+              for sym, p in list(pend.items()):                       # alerts whose Telegram send failed earlier: retry for 15 minutes
+                  if now > p["until"]:
+                      log(f"giving up on held alert {sym}")
+                      del pend[sym]
+                      continue
+                  if sent_today >= cfg["daily_budget"]:
+                      continue
+                  if telegram(f"(delayed {max(1, round((now - p['queued']) / 60))} min after a failed send)\n" + message(p["ev"], sent_today + 1, cfg["daily_budget"])):
+                      sent_today += 1
+                      state["cool"][sym] = now
+                      mark_sent(p["ts_utc"], sym, "sent late")
+                      del pend[sym]
               rows = []
               mc_cache = state.setdefault("mcap", {})
               for e in evs:
@@ -563,10 +612,19 @@ jobs:
                       e["news"] = news(norm(e["sym"][:-5]))
                   blocked = e["mcap"] is not None and e["mcap"] < cfg["min_mcap_usd"]
                   if e["rules"] and not blocked and sent_today < cfg["daily_budget"] and cfg["send"]:
+                      e["send_status"] = ""
                       if telegram(message(e, sent_today + 1, cfg["daily_budget"])):
                           sent_today += 1
                           e["sent"] = 1
+                          e["send_status"] = "ok"
                           state["cool"][e["sym"]] = now
+                      else:
+                          e["send_status"] = "failed, retrying"
+                          e["send_error"] = LAST_TG_ERROR
+                          ts_txt = dt.datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M")
+                          held = {k: v for k, v in e.items() if k not in ("news",)}
+                          held["news"] = list(e["news"]) if e.get("news") else None
+                          pend[e["sym"]] = {"until": now + 900, "queued": now, "ts_utc": ts_txt, "ev": held}
                   e["done_ts"] = int(time.time())          # when the alert went out (or the row was logged)
                   rows.append(e)
               state["sent"] = {k: v for k, v in state["sent"].items() if int(k) >= now // 86400 - 10}
@@ -600,7 +658,7 @@ jobs:
                                "ts_eat": dt.datetime.fromtimestamp(e["ts"] + 3 * 3600, UTC).strftime("%Y-%m-%d %H:%M"),
                                "logged_utc": dt.datetime.fromtimestamp(e["done_ts"], UTC).strftime("%H:%M:%S"),
                                "lag_min": round((e["done_ts"] - (e["ts"] + 60)) / 60, 1),
-                               "n_oi": e.get("n_oi", ""), "news_n": "" if e["news"] is None else e["news"][0],
+                               "n_oi": e.get("n_oi", ""), "send_status": e.get("send_status", ""), "send_error": e.get("send_error", ""), "news_n": "" if e["news"] is None else e["news"][0],
                                "news_top": "" if not e["news"] or not e["news"][1] else e["news"][1][0][:120]}
                           for k in NUM_COLS:
                               d[k] = "" if e.get(k) is None else round(e[k], 3)
@@ -779,24 +837,81 @@ jobs:
           LOOP_SECONDS = 335 * 60          # one run keeps scanning this long, then starts the next run itself
 
 
-          def git_save(msg="scanner update"):
-              import subprocess
+          SAVE_FAILS = 0
+          SAVE_WARNED = 0.0
 
-              def run(*a):
-                  return subprocess.run(a, capture_output=True, text=True)
+
+          def _git(*a):
+              import subprocess
+              return subprocess.run(a, capture_output=True, text=True)
+
+
+          def git_save(msg="scanner update"):
+              """Commit and push the live/ logs (never config.json, which only the user edits). Never silent: failures are logged and counted."""
+              global SAVE_FAILS, SAVE_WARNED
               try:
-                  run("git", "config", "user.name", "github-actions")
-                  run("git", "config", "user.email", "github-actions@users.noreply.github.com")
-                  run("git", "add", "-A", LIVE)
-                  if run("git", "diff", "--cached", "--quiet").returncode == 0:
-                      return
-                  run("git", "commit", "-q", "-m", msg)
-                  for _ in range(3):
-                      if run("git", "pull", "--rebase", "-q").returncode == 0 and run("git", "push", "-q").returncode == 0:
-                          break
-                      time.sleep(4)
+                  _git("git", "config", "user.name", "github-actions")
+                  _git("git", "config", "user.email", "github-actions@users.noreply.github.com")
+                  try:                                   # append-only logs merge by keeping every row from both sides (no lost rows, no conflicts)
+                      ap = _git("git", "rev-parse", "--git-path", "info/attributes").stdout.strip()
+                      os.makedirs(os.path.dirname(ap), exist_ok=True)
+                      with open(ap, "w") as f:
+                          f.write(f"{LIVE}/events.csv merge=union\n{LIVE}/outcomes.csv merge=union\n")
+                  except Exception:
+                      pass
+                  _git("git", "add", "-A", LIVE, f":!{LIVE}/config.json")
+                  if _git("git", "diff", "--cached", "--quiet").returncode != 0:
+                      r = _git("git", "commit", "-q", "-m", msg)
+                      if r.returncode != 0:
+                          log(f"SAVE: commit failed: {r.stderr.strip()[:200]}")
+                  branch = _git("git", "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
+                  ahead = _git("git", "rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip()
+                  if ahead == "0":
+                      SAVE_FAILS = 0
+                      return True
+                  _git("git", "checkout", "--", f"{LIVE}/config.json")        # the scanner never edits it; drop any stray local change so pulls cannot be blocked
+                  for attempt in range(4):
+                      r = _git("git", "pull", "--rebase", "-q")
+                      if r.returncode != 0:
+                          log(f"SAVE: pull --rebase failed (try {attempt + 1}): {(r.stderr or r.stdout).strip()[:200]}")
+                          _git("git", "rebase", "--abort")
+                          r = _git("git", "pull", "--no-rebase", "--no-edit", "-X", "ours", "-q")
+                          if r.returncode != 0:
+                              log(f"SAVE: merge fallback failed: {(r.stderr or r.stdout).strip()[:200]}")
+                              _git("git", "merge", "--abort")
+                              time.sleep(3)
+                              continue
+                      r = _git("git", "push", "-q")
+                      if r.returncode == 0:
+                          SAVE_FAILS = 0
+                          return True
+                      log(f"SAVE: push failed (try {attempt + 1}): {(r.stderr or r.stdout).strip()[:200]}")
+                      time.sleep(3)
               except Exception as e:
-                  log(f"git save failed: {type(e).__name__}")
+                  log(f"SAVE: exception {type(e).__name__}: {e}")
+              SAVE_FAILS += 1
+              log(f"SAVE FAILED ({SAVE_FAILS} cycles in a row); data is kept locally and retried next cycle")
+              if SAVE_FAILS >= 3 and time.time() - SAVE_WARNED > 7200:
+                  SAVE_WARNED = time.time()
+                  telegram(f"Scanner warning: could not save logs for {SAVE_FAILS} cycles in a row. Alerts still go out, but the log and counters may be behind. Check the Actions run.")
+              return False
+
+
+          def daily_status(now, state):
+              """One Telegram status line a day (first scan after 05:00 UTC = 08:00 Nairobi) so a silent gap is noticed within a day."""
+              today = str(now // 86400)
+              if dt.datetime.fromtimestamp(now, UTC).hour < 5 or state.get("status_day") == today:
+                  return
+              state["status_day"] = today
+              rows = read_events()
+              since = dt.datetime.fromtimestamp(now - 86400, UTC).strftime("%Y-%m-%d %H:%M")
+              day = [r for r in rows if r["ts_utc"] >= since]
+              sent = [r for r in day if r.get("sent") == "1"]
+              hours = len({r["ts_utc"][:13] for r in day})
+              telegram(f"Scanner status (last 24h): {len(day)} events logged in {hours} different hours, {len(sent)} alerts sent, "
+                       f"{sum(1 for r in day if r.get('send_status', '').startswith('failed'))} send failures, save failures now: {SAVE_FAILS}.")
+              with open(f"{LIVE}/state.json", "w") as f:
+                  json.dump(state, f)
 
 
           def loop(now0):
@@ -809,6 +924,7 @@ jobs:
                       scan(now)
                       d = dt.datetime.fromtimestamp(now, UTC)
                       state = load_json(f"{LIVE}/state.json", {"cool": {}, "sent": {}})
+                      daily_status(now, state)
                       today = str(now // 86400)
                       if d.weekday() == 0 and (d.hour, d.minute) >= (5, 30) and state.get("review_day") != today:
                           state["review_day"] = today
@@ -841,24 +957,13 @@ jobs:
                   os.makedirs(LIVE, exist_ok=True)
                   with open(f"{LIVE}/last_error.txt", "w") as f:
                       f.write(traceback.format_exc())
-                  sys.exit(0)
+              git_save("scanner update (end of run)")          # always try to save at the end, whatever happened
+              sys.exit(0)
 
 
           if __name__ == "__main__":
               main()
           PY
-
-      - name: Save logs
-        if: always()
-        run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          mkdir -p live
-          git add -A live
-          if ! git diff --cached --quiet; then
-            git commit -m "scanner update"
-            for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 4; done
-          fi
 
       - name: Start the next loop
         if: always() && (github.event.inputs.mode || 'loop') == 'loop'
