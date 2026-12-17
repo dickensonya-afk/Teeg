@@ -419,19 +419,49 @@ jobs:
 
 
           def venue_oi_change(snaps, key, base, cur, now, minutes, tol, dev_out=None):
+              """% change of `cur` against the OI `minutes` ago. v2f: when snapshots exist on both sides of the target time (e.g. after a
+              restart, with only hourly snapshots), the baseline is interpolated linearly between them; otherwise the nearest snapshot within tol."""
               if not cur:
                   return None
-              best = None
-              for s_ in snaps:
-                  if base in s_.get(key, {}):
-                      d = abs(now - s_["t"] - minutes * 60)
-                      if d <= tol and (best is None or d < best[0]):
-                          best = (d, s_[key][base])
-              if not best or best[1] <= 0:
+              target = now - minutes * 60
+              pts = sorted((s_["t"], s_[key][base]) for s_ in snaps if base in s_.get(key, {}) and s_[key][base] > 0)
+              if not pts:
+                  return None
+              before = [p for p in pts if p[0] <= target]
+              after = [p for p in pts if p[0] >= target]
+              base_oi, dev = None, None
+              if before and after:
+                  (t0, v0), (t1, v1) = before[-1], after[0]
+                  if t1 - t0 <= 90 * 60:
+                      base_oi = v0 if t1 == t0 else v0 + (v1 - v0) * (target - t0) / (t1 - t0)
+                      dev = min(target - t0, t1 - target) / 60.0
+              if base_oi is None:
+                  near = min(pts, key=lambda p: abs(p[0] - target))
+                  if abs(near[0] - target) <= tol:
+                      base_oi, dev = near[1], abs(near[0] - target) / 60.0
+              if not base_oi or base_oi <= 0:
                   return None
               if dev_out is not None:
-                  dev_out.append(best[0] / 60.0)
-              return (cur / best[1] - 1) * 100
+                  dev_out.append(dev)
+              return (cur / base_oi - 1) * 100
+
+
+          def okx_oi_hist(V, base):
+              """OKX 5-minute OI history (coin units, same as the live oiCcy): {unix seconds: oi} or None."""
+              inst = V["okx"].get(base, {}).get("inst")
+              if not inst:
+                  return None
+              r = jget(f"https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId={inst}&period=5m")
+              out = {}
+              try:
+                  for x in (r or {}).get("data", []) or []:
+                      try:
+                          out[int(x[0]) // 1000] = float(x[2])
+                      except Exception:
+                          pass
+              except Exception:
+                  return None
+              return out or None
 
 
           def news(base):
@@ -606,7 +636,16 @@ jobs:
                   e["oi4h_g"], e["oi24h_g"] = e["oi4h"], e["oi24h"]
                   for key, tag in (("okx", "o"), ("bg", "b")):
                       cur = V[key].get(base, {}).get("oi")
-                      e["oi4h_" + tag] = venue_oi_change(snaps, key, base, cur, now, 240, 30 * 60, devs)
+                      e["oi4h_" + tag] = None
+                      if key == "okx" and cur:
+                          hist = okx_oi_hist(V, base)               # exact 5-minute baseline, independent of our own snapshots
+                          if hist:
+                              tt = min(hist, key=lambda t_: abs(t_ - (now - 14400)))
+                              if abs(tt - (now - 14400)) <= 450 and hist[tt] > 0 and now - max(hist) <= 20 * 60:
+                                  e["oi4h_o"] = (cur / hist[tt] - 1) * 100
+                                  devs.append(abs(tt - (now - 14400)) / 60.0)
+                      if e["oi4h_" + tag] is None:
+                          e["oi4h_" + tag] = venue_oi_change(snaps, key, base, cur, now, 240, 30 * 60, devs)
                       e["oi24h_" + tag] = venue_oi_change(snaps, key, base, cur, now, 1440, 60 * 60)
                       oi4.append(e["oi4h_" + tag])
                       oi24.append(e["oi24h_" + tag])
