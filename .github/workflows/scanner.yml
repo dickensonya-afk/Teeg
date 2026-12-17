@@ -86,10 +86,12 @@ jobs:
                         "prev50", "dist90", "adr14", "taker_lsr", "rules", "liquid", "mcap", "sent",
                         "gate_q10", "gate_vm", "vol24_gate", "venues", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b",
                         "n_oi", "news_n", "news_top", "ts_eat", "logged_utc", "lag_min", "send_status", "send_error",
-                        "oi_age_min", "oi_src", "oi_dev4_min"]
+                        "oi_age_min", "oi_src", "oi_dev4_min", "near", "btc_1h", "btc_day", "ext3d", "ext7d"]
           NUM_COLS = ("pct_above_open", "p10", "vm", "q10", "vol24", "oi1h", "oi4h", "oi24h", "prev50", "dist90", "adr14", "taker_lsr",
-                      "gate_q10", "gate_vm", "vol24_gate", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b", "oi_age_min", "oi_dev4_min")
+                      "gate_q10", "gate_vm", "vol24_gate", "oi4h_g", "oi4h_o", "oi4h_b", "oi24h_g", "oi24h_o", "oi24h_b", "oi_age_min", "oi_dev4_min", "btc_1h", "btc_day", "ext3d", "ext7d")
           MULT = {}
+          REJ_COLS = ["ts_utc", "ts_eat", "sym", "reason", "price", "open", "pct_above_open", "p10", "vm", "q10", "gate_q10", "vol24", "logged_utc"]
+          OUT_COLS = ["ts_utc", "sym", "peak_pct_vs_open", "peak_pct_vs_price", "dd_pct_vs_price", "min_to_peak", "up30", "up50", "up100"]
 
 
           def log(m):
@@ -476,7 +478,8 @@ jobs:
                   return None
 
 
-          def enrich(sym, ev, now):
+          def enrich_price(sym, ev, now):
+              """Daily-candle facts (day open, previous runner, distance from the 90d high, ADR, extension from the 3d/7d low)."""
               d = candles(sym, "1d", 125)
               day0 = now // 86400 * 86400
               today = [c for c in d if c[0] == day0]
@@ -491,9 +494,53 @@ jobs:
               ev["dist90"] = (ev["price"] / h90 - 1) * 100
               r14 = [(c[2] / c[3] - 1) * 100 for c in prior[-14:] if c[3] > 0]
               ev["adr14"] = st.mean(r14) if r14 else None
+              for key, n in (("ext3d", 2), ("ext7d", 6)):
+                  lows = [c[3] for c in prior[-n:] if c[3] > 0] + ([today[0][3]] if today[0][3] > 0 else [])
+                  ev[key] = (ev["price"] / min(lows) - 1) * 100 if lows else None
+              return ev
+
+
+          def enrich_oi(sym, ev, now):
               o = oi_changes(sym, now)
               ev.update(oi1h=o["oi1h"], oi4h=o["oi4h"], oi24h=o["oi24h"], taker_lsr=o["lsr"], oi_age_min=o["age"], oi_src=o["src"])
               return ev
+
+
+          def enrich(sym, ev, now):
+              e = enrich_price(sym, ev, now)
+              return enrich_oi(sym, e, now) if e else None
+
+
+          def near_miss(ev, cfg):
+              """For an event with no rule: which rule it is exactly ONE condition short of, and by how much (e.g. 'A:OI24h 9.66/10')."""
+              pr, sc = cfg["priority"], cfg["secondary"]
+              v = lambda k: ev.get(k)
+              rules = {
+                  "A": [("P", v("p10"), pr["p"], 1), ("V", v("vm"), pr["v"], 1), ("prev50", v("prev50"), 1, 1), ("OI24h", v("oi24h"), pr["oi24h"], 1)],
+                  "B": [("P", v("p10"), pr["p"], 1), ("V", v("vm"), pr["v"], 1), ("prev50", v("prev50"), 1, 1), ("OI4h", v("oi4h"), pr["oi4h"], 1)],
+                  "C": [("P", v("p10"), sc["p"], 1), ("V", v("vm"), sc["v"], 1), ("OI4h", v("oi4h"), sc["oi4h"], 1), ("dist90", v("dist90"), sc["dist90"], -1)],
+              }
+              out = []
+              for name, conds in rules.items():
+                  bad = [(l, x, t) for l, x, t, d in conds if x is None or (x < t if d == 1 else x > t)]
+                  if len(bad) == 1:
+                      l, x, t = bad[0]
+                      out.append(f"{name}:{l} {'n/a' if x is None else '%.3g' % x}/{t}")
+              return "|".join(out)
+
+
+          def btc_moves(now):
+              """BTC move over the last hour and since the UTC day open (context for every event)."""
+              try:
+                  c5 = candles("BTC_USDT", "5m", limit=20)
+                  d1 = candles("BTC_USDT", "1d", limit=2)
+                  day0 = now // 86400 * 86400
+                  op = [c[1] for c in d1 if c[0] == day0]
+                  h1 = (c5[-1][4] / c5[-13][4] - 1) * 100 if len(c5) >= 13 else None
+                  dy = (c5[-1][4] / op[0] - 1) * 100 if c5 and op else None
+                  return h1, dy
+              except Exception:
+                  return None, None
 
 
           def match_rules(ev, cfg):
@@ -580,6 +627,8 @@ jobs:
               state = load_json(f"{LIVE}/state.json", {"cool": {}, "sent": {}})
               state.setdefault("last_ts", {})        # coin -> candle time of its last logged event (never log the same minute twice)
               state.setdefault("last_log", {})       # coin -> when its last event was logged
+              state.setdefault("rej_last", {})       # "coin|reason" -> when it was last written to rejects.csv (at most once per 30 min)
+              REJ = []
               contracts = get("/futures/usdt/contracts")
               tick = get("/futures/usdt/tickers")
               if not contracts or not tick:
@@ -607,6 +656,23 @@ jobs:
               snaps = update_snaps(V, [norm(n[:-5]) for n in syms], now)
               cooldown = cfg["cooldown_min"] * 60
 
+              def rej(reason, h):
+                  """Record a coin that fired the wide trigger but was dropped (rejects.csv). Never raises."""
+                  try:
+                      key = f"{h['sym']}|{reason}"
+                      if now - state["rej_last"].get(key, 0) < 1800:
+                          return
+                      state["rej_last"][key] = now
+                      g = lambda k, f: "" if h.get(k) is None else f % h[k]
+                      REJ.append({"ts_utc": dt.datetime.fromtimestamp(h["ts"], UTC).strftime("%Y-%m-%d %H:%M"),
+                                  "ts_eat": dt.datetime.fromtimestamp(h["ts"] + 3 * 3600, UTC).strftime("%Y-%m-%d %H:%M"),
+                                  "sym": h["sym"], "reason": reason, "price": g("price", "%.8g"), "open": g("open", "%.8g"),
+                                  "pct_above_open": g("pct_above_open", "%.2f"), "p10": g("p10", "%.2f"), "vm": g("vm", "%.2f"),
+                                  "q10": g("q10", "%.0f"), "gate_q10": g("gate_q10", "%.0f"), "vol24": g("vol24", "%.0f"),
+                                  "logged_utc": dt.datetime.fromtimestamp(now, UTC).strftime("%H:%M:%S")})
+                  except Exception:
+                      pass
+
               def work(sym):
                   # state["cool"] = when an ALERT was last sent for the coin (60 min silence). Logged events without an alert do not block it.
                   if now - state["cool"].get(sym, 0) < cooldown:
@@ -626,10 +692,16 @@ jobs:
                   h.update(sym=sym, vol24=vol24[sym], vol24_gate=gvol[sym], gate_q10=h["q10"], gate_vm=h["vm"], q10=q10, vm=vm,
                            venues="".join(sorted(maps)))
                   if q10 < cfg["min_q10_usd"] or vm < cfg["log_v"]:
+                      rej("volume_floor", h)
                       return None
-                  e = enrich(sym, h, now)
-                  if not e or e["pct_above_open"] > cfg["x_gate_pct"]:
+                  e = enrich_price(sym, h, now)
+                  if not e:
+                      rej("no_history", h)
                       return None
+                  if e["pct_above_open"] > cfg["x_gate_pct"]:
+                      rej("x_gate", e)                 # no OI calls for these: only the price/volume facts are recorded
+                      return None
+                  enrich_oi(sym, e, now)
                   oi4 = [e["oi4h"]]
                   oi24 = [e["oi24h"]]
                   devs = []
@@ -657,6 +729,7 @@ jobs:
                   e["oi_dev4_min"] = max(devs) if devs else None
                   e["rules"] = match_rules(e, cfg)
                   if not e["rules"] and now - state["last_log"].get(sym, 0) < 600:
+                      rej("silenced", e)
                       return None                  # no rule match: log a coin at most once per 10 minutes
                   e["liquid"] = int(e["q10"] >= cfg["liquid_q10_usd"] and e["vol24"] >= cfg["liquid_vol24_usd"])
                   e["day"] = e["ts"] // 86400
@@ -665,6 +738,24 @@ jobs:
               with ThreadPoolExecutor(THREADS) as pool:
                   evs = [e for e in pool.map(work, syms) if e]
               evs.sort(key=lambda e: (0 if e["rules"] else 1, 0 if e["liquid"] else 1, e["ts"]))
+              if REJ:
+                  try:
+                      rp = f"{LIVE}/rejects.csv"
+                      newf = not os.path.exists(rp)
+                      with open(rp, "a", newline="") as f:
+                          wr = csv.DictWriter(f, fieldnames=REJ_COLS, extrasaction="ignore")
+                          if newf:
+                              wr.writeheader()
+                          wr.writerows(REJ)
+                      log(f"{len(REJ)} dropped coins written to rejects.csv (" + ", ".join(sorted({r['reason'] for r in REJ})) + ")")
+                  except Exception as ex:
+                      log(f"rejects.csv write failed: {ex}")
+              if evs:
+                  b1, bd = btc_moves(now)
+                  for e in evs:
+                      e["btc_1h"], e["btc_day"] = b1, bd
+              for e in evs:
+                  e["near"] = "" if e["rules"] else near_miss(e, cfg)
               today = str(now // 86400)
               sent_today = state["sent"].get(today, 0)
               pend = state.setdefault("pending", {})
@@ -718,6 +809,7 @@ jobs:
               state["sent"][today] = sent_today
               for k in ("cool", "last_ts", "last_log"):
                   state[k] = {a: b for a, b in state[k].items() if now - b < 86400}
+              state["rej_last"] = {a: b for a, b in state["rej_last"].items() if now - b < 7200}
               state["mcap"] = {k: v for k, v in mc_cache.items() if now - v[0] < 7 * 86400}
               with open(f"{LIVE}/state.json", "w") as f:
                   json.dump(state, f)
@@ -746,7 +838,7 @@ jobs:
                                "logged_utc": dt.datetime.fromtimestamp(e["done_ts"], UTC).strftime("%H:%M:%S"),
                                "lag_min": round((e["done_ts"] - (e["ts"] + 60)) / 60, 1),
                                "n_oi": e.get("n_oi", ""), "oi_src": e.get("oi_src", ""), "send_status": e.get("send_status", ""), "send_error": e.get("send_error", ""), "news_n": "" if e["news"] is None else e["news"][0],
-                               "news_top": "" if not e["news"] or not e["news"][1] else e["news"][1][0][:120]}
+                               "news_top": "" if not e["news"] or not e["news"][1] else e["news"][1][0][:120], "near": e.get("near", "")}
                           for k in NUM_COLS:
                               d[k] = "" if e.get(k) is None else round(e[k], 3)
                           wr.writerow(d)
@@ -763,25 +855,46 @@ jobs:
                   return []
 
 
-          def label_outcomes(now):
-              path = f"{LIVE}/outcomes.csv"
+          def _label(rows, path, now):
+              """Outcome of each logged row, from candles after it (events at least 25h old, once). 5-minute candles for the first 3h, hourly after.
+              peak/drawdown are measured from the logged price; peak_pct_vs_open from the UTC day open. The first <=4 minutes after the event are not covered."""
               done = set()
               if os.path.exists(path):
                   with open(path) as f:
-                      done = {(r["ts_utc"], r["sym"]) for r in csv.DictReader(f)}
+                      rd = csv.DictReader(f)
+                      head = rd.fieldnames
+                      old = list(rd)
+                  if head != OUT_COLS:                                   # upgrade the older 3-column file
+                      with open(path, "w", newline="") as f:
+                          wr = csv.DictWriter(f, fieldnames=OUT_COLS, extrasaction="ignore")
+                          wr.writeheader()
+                          wr.writerows(old)
+                  done = {(r["ts_utc"], r["sym"]) for r in old}
               todo = []
-              for r in read_events():
-                  ts = int(dt.datetime.strptime(r["ts_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp())
+              for r in rows:
+                  try:
+                      ts = int(dt.datetime.strptime(r["ts_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp())
+                  except Exception:
+                      continue
                   if (r["ts_utc"], r["sym"]) not in done and ts + 25 * 3600 < now:
                       todo.append((ts, r))
 
               def work(x):
                   ts, r = x
-                  cs = candles(r["sym"], "1h", frm=ts // 3600 * 3600, to=ts + 86400)
-                  op = fnum(r["open"])
-                  if not cs or not op:
+                  try:
+                      start = -(-(ts + 60) // 300) * 300
+                      cs = candles(r["sym"], "5m", frm=start, to=ts + 3 * 3600) + candles(r["sym"], "1h", frm=(ts + 3 * 3600) // 3600 * 3600, to=ts + 86400)
+                      pr, op = fnum(r.get("price")), fnum(r.get("open"))
+                      cs = [c for c in cs if c[0] >= start]
+                      if not cs or not pr:
+                          return None
+                      hi = max(cs, key=lambda c: c[2])
+                      lo = min(c[3] for c in cs)
+                      pk = (hi[2] / pr - 1) * 100
+                      return [r["ts_utc"], r["sym"], "" if not op else round((hi[2] / op - 1) * 100, 1), round(pk, 1), round((lo / pr - 1) * 100, 1),
+                              round((hi[0] - ts) / 60), int(pk >= 30), int(pk >= 50), int(pk >= 100)]
+                  except Exception:
                       return None
-                  return (r["ts_utc"], r["sym"], round((max(c[2] for c in cs) / op - 1) * 100, 1))
               with ThreadPoolExecutor(THREADS) as pool:
                   res = [x for x in pool.map(work, todo) if x]
               if res:
@@ -789,9 +902,22 @@ jobs:
                   with open(path, "a", newline="") as f:
                       wr = csv.writer(f)
                       if new:
-                          wr.writerow(["ts_utc", "sym", "peak_pct_vs_open"])
+                          wr.writerow(OUT_COLS)
                       wr.writerows(res)
-              log(f"labelled {len(res)} of {len(todo)} events")
+              log(f"labelled {len(res)} of {len(todo)} rows in {os.path.basename(path)}")
+
+
+          def label_outcomes(now):
+              _label(read_events(), f"{LIVE}/outcomes.csv", now)
+
+
+          def label_rejects(now):
+              try:
+                  with open(f"{LIVE}/rejects.csv") as f:
+                      rows = [r for r in csv.DictReader(f) if r.get("reason") != "silenced"]
+              except FileNotFoundError:
+                  rows = []
+              _label(rows, f"{LIVE}/reject_outcomes.csv", now)
 
 
           def review(now):
@@ -801,7 +927,7 @@ jobs:
               out = {}
               if os.path.exists(f"{LIVE}/outcomes.csv"):
                   with open(f"{LIVE}/outcomes.csv") as f:
-                      out = {(r["ts_utc"], r["sym"]): float(r["peak_pct_vs_open"]) for r in csv.DictReader(f)}
+                      out = {(r["ts_utc"], r["sym"]): float(r["peak_pct_vs_open"]) for r in csv.DictReader(f) if r.get("peak_pct_vs_open") not in (None, "")}
               since = now - 7 * 86400
               week = [r for r in evs if int(dt.datetime.strptime(r["ts_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp()) >= since]
               L = [f"WEEKLY REVIEW to {dt.datetime.fromtimestamp(now, UTC):%Y-%m-%d} (UTC). Nothing was changed; this is a recommendation report only.", ""]
@@ -943,7 +1069,7 @@ jobs:
                       ap = _git("git", "rev-parse", "--git-path", "info/attributes").stdout.strip()
                       os.makedirs(os.path.dirname(ap), exist_ok=True)
                       with open(ap, "w") as f:
-                          f.write(f"{LIVE}/events.csv merge=union\n{LIVE}/outcomes.csv merge=union\n")
+                          f.write("".join(f"{LIVE}/{n} merge=union\n" for n in ("events.csv", "outcomes.csv", "rejects.csv", "reject_outcomes.csv")))
                   except Exception:
                       pass
                   _git("git", "add", "-A", LIVE, f":!{LIVE}/config.json")
@@ -1013,6 +1139,15 @@ jobs:
                       state = load_json(f"{LIVE}/state.json", {"cool": {}, "sent": {}})
                       daily_status(now, state)
                       today = str(now // 86400)
+                      if (d.hour, d.minute) >= (5, 30) and state.get("label_day") != today:
+                          state["label_day"] = today                          # nightly outcome labelling (events/rejects at least 25h old)
+                          with open(f"{LIVE}/state.json", "w") as f:
+                              json.dump(state, f)
+                          try:
+                              label_outcomes(now)
+                              label_rejects(now)
+                          except Exception:
+                              log("labelling failed\n" + traceback.format_exc())
                       if d.weekday() == 0 and (d.hour, d.minute) >= (5, 30) and state.get("review_day") != today:
                           state["review_day"] = today
                           with open(f"{LIVE}/state.json", "w") as f:
