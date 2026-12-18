@@ -27,6 +27,14 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}   # a queued run must start from the latest commit, not the one that existed when it was queued
           fetch-depth: 0
 
+      - name: Restore OI snapshot memory
+        uses: actions/cache/restore@v4
+        with:
+          path: ring_cache
+          key: oi-ring-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            oi-ring-
+
       - name: Run scanner
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
@@ -402,12 +410,41 @@ jobs:
                       "bg": {b: V["bg"][b]["oi"] for b in bases if b in V["bg"] and V["bg"][b].get("oi")}}
 
 
-          RING = []          # v2e: dense (every scan) OKX/Bitget OI snapshots, kept in memory for ~5 h (not committed)
+          RING = []          # dense (every scan) OKX/Bitget OI snapshots for ~5 h; v2h: saved to a local file each scan and kept between runs by the workflow cache
+          RING_PATH = "ring_cache/oi_ring.json"      # not under live/, so it is never committed
+          RING_LOADED = False
+
+
+          def _ring_load(now):
+              global RING_LOADED
+              RING_LOADED = True
+              try:
+                  with open(RING_PATH) as f:
+                      rows = json.load(f)
+                  keep = [x for x in rows if isinstance(x, dict) and isinstance(x.get("t"), (int, float)) and 0 <= now - x["t"] <= 5 * 3600]
+                  have = {x["t"] for x in RING}
+                  RING[:] = sorted(keep + [x for x in RING if x["t"] not in {k["t"] for k in keep}], key=lambda x: x["t"])
+                  log(f"OI snapshot memory restored: {len(keep)} snapshots from the previous run")
+              except Exception:
+                  pass
+
+
+          def _ring_save():
+              try:
+                  os.makedirs(os.path.dirname(RING_PATH), exist_ok=True)
+                  tmp = RING_PATH + ".tmp"
+                  with open(tmp, "w") as f:
+                      json.dump(RING, f, separators=(",", ":"))
+                  os.replace(tmp, RING_PATH)
+              except Exception:
+                  pass
 
 
           def update_snaps(V, bases, now):
-              """Hourly snapshots are committed (oi_snap.json); every scan also adds an in-memory snapshot so 1h/4h baselines are within ~2.5 min."""
+              """Hourly snapshots are committed (oi_snap.json); every scan also adds a dense snapshot (kept ~5 h, restored after a restart)."""
               path = f"{LIVE}/oi_snap.json"
+              if not RING_LOADED:
+                  _ring_load(now)
               snaps = [s_ for s_ in load_json(path, {"snaps": []}).get("snaps", []) if now - s_["t"] <= 26 * 3600]
               cur = oi_snapshot_now(V, bases)
               cur = {k: {b: float("%.6g" % v) for b, v in d.items()} for k, d in cur.items()}
@@ -417,6 +454,7 @@ jobs:
                       json.dump({"snaps": snaps}, f, separators=(",", ":"))
               RING[:] = [x for x in RING if now - x["t"] <= 5 * 3600 and x["t"] != now]
               RING.append({"t": now, **cur})
+              _ring_save()
               return sorted(snaps + RING, key=lambda x: x["t"])
 
 
@@ -1186,6 +1224,13 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
+
+      - name: Save OI snapshot memory
+        if: always() && hashFiles('ring_cache/oi_ring.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ring_cache
+          key: oi-ring-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Start the next loop
         if: always() && (github.event.inputs.mode || 'loop') == 'loop'
