@@ -1,0 +1,151 @@
+name: december-study
+on:
+  workflow_dispatch:
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: December runners and signals
+        run: |
+          cat > december.py <<'PY'
+          import concurrent.futures as cf, csv, json, os, statistics as st, time, urllib.request, urllib.error
+          from datetime import datetime, timezone
+
+          DAY, HOUR = 86400, 3600
+          GATE = "https://api.gateio.ws/api/v4/futures/usdt"
+          BIN = "https://data-api.binance.vision/api/v3"
+          NOW = int(time.time()); TODAY = NOW // DAY * DAY
+          START = int(datetime(2025, 12, 1, tzinfo=timezone.utc).timestamp())
+          HOLD, COST = 48, 0.005                       # 48 hours; 0.5% per trade for fees and slippage
+          TARGETS, STOPS = [0.20, 0.30, 0.50], [0.08, 0.12, 0.20]
+
+          def get(url):
+              for i in range(5):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "study", "Accept": "application/json"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (400, 404): return None
+                      time.sleep(2 * (i + 1))
+                  except Exception:
+                      time.sleep(2 * (i + 1))
+              return None
+
+          FIRST = int(datetime(2026, 11, 30, tzinfo=timezone.utc).timestamp())   # close that leads into 1 Dec
+          LAST = int(datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp())    # close that leads into 29 Dec
+
+          def study(sym):
+              j = get(f"{GATE}/candlesticks?contract={sym}_USDT&interval=1d&limit=250") or []
+              k = [dict(t=int(x["t"]), o=float(x["o"]), h=float(x["h"]), l=float(x["l"]), c=float(x["c"]),
+                        v=float(x.get("sum") or 0)) for x in j]
+              rows = []
+              for i in range(40, len(k)):
+                  d = k[i]
+                  if not (FIRST - 4 * DAY <= d["t"] <= LAST) or d["t"] >= TODAY or d["c"] <= 0: continue
+                  old = k[max(0, i - 99):i - 2]
+                  prior = max(max(x["h"] for x in old[n:n+3]) / old[n]["o"] - 1 for n in range(len(old)) if old[n]["o"] > 0)
+                  adr = st.mean(x["h"] / x["l"] - 1 for x in k[i-13:i+1] if x["l"] > 0)
+                  rng = max(x["h"] for x in k[i-9:i+1]) / max(1e-12, min(x["l"] for x in k[i-9:i+1])) - 1
+                  vbase = st.mean(x["v"] for x in k[i-30:i])
+                  vol = prior >= 0.5 and adr >= 0.10 and rng >= 0.40 and vbase > 0 and d["v"] >= 2 * vbase
+                  brk = vol and d["c"] > max(x["h"] for x in k[i-10:i])
+                  two, week = k[i+1:i+3], k[i+1:i+8]
+                  up2 = max((x["h"] for x in two), default=0) / d["c"]
+                  dbl = d["t"] >= FIRST and up2 >= 2 and max(x["c"] for x in two) / d["c"] >= 1.6
+                  rows.append(dict(t=d["t"], c=d["c"], day=d["c"] / d["o"] - 1, vol=vol, brk=brk, dbl=dbl,
+                                   up2=up2 - 1, done=d["t"] + 3 * DAY <= TODAY,
+                                   week=max((x["h"] for x in week), default=d["c"]) / d["c"] - 1))
+              return rows
+
+          def alerts():
+              out, first = {}, None
+              for e in csv.DictReader(open("live/events.csv")):
+                  t = int(datetime.strptime(e["ts_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp())
+                  first = min(first or t, t)
+                  if set("ABC") & set(e["rules"]):
+                      out.setdefault(e["sym"].replace("_USDT", ""), []).append((t, float(e["price"]), e["rules"]))
+              return out, first
+
+          def main():
+              contracts = get(f"{GATE}/contracts") or []
+              bad = {"stocks", "indices", "forex", "commodities", "metals"}
+              syms = [c["name"][:-5] for c in contracts if c["name"].endswith("_USDT")
+                      and c.get("contract_type", "") not in bad and c["name"] != "BTC_USDT"]
+              if not syms: raise SystemExit("Gate contract list failed")
+              data = dict(zip(syms, cf.ThreadPoolExecutor(6).map(study, syms)))
+              rule, logstart = alerts()
+              day = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%d %b")
+              eat = lambda t: datetime.fromtimestamp(t + 3 * HOUR, timezone.utc).strftime("%d %b %H:%M")
+              runs = []
+              for s, rows in data.items():
+                  cur = []
+                  for r in rows:
+                      if not r["dbl"]: continue
+                      if cur and r["t"] - cur[-1]["t"] > 10 * DAY:
+                          runs.append((cur[0]["t"], s, cur)); cur = []
+                      cur.append(r)
+                  if cur: runs.append((cur[0]["t"], s, cur))
+              runs.sort(key=lambda x: (x[0], x[1]))
+              lines = ["# December runners", "",
+                       "Runner = price doubles within 2 days of a daily close. The new signal is checked from 4 days "
+                       "before that close; later signals are not counted. Signals are known at the close (03:00 Kenya time).", "",
+                       "| Coin | Runs from close of | Best 2-day rise | New signal | With breakout | Price then vs run close "
+                       "| Rise in 7 days after signal | First rule A/B/C alert | Alert price vs run close |",
+                       "|---|---|---|---|---|---|---|---|---|"]
+              got = {"vol": 0, "brk": 0, "rule": 0, "logged": 0}
+              for t0, s, cur in runs:
+                  t1, base = cur[-1]["t"], cur[0]["c"]
+                  near = [r for r in data[s] if t0 - 4 * DAY <= r["t"] <= t0]
+                  v = next((r for r in near if r["vol"]), None)
+                  b = next((r for r in near if r["brk"]), None)
+                  got["vol"] += bool(v); got["brk"] += bool(b)
+                  a = None
+                  if t0 + DAY >= logstart:
+                      got["logged"] += 1
+                      a = next((x for x in sorted(rule.get(s, [])) if t0 - 3 * DAY <= x[0] <= t1 + 3 * DAY), None)
+                      got["rule"] += bool(a) and a[0] <= t0 + DAY
+                  lines.append(f"| {s} | {day(t0)} | +{100*max(r['up2'] for r in cur):.0f}% "
+                               f"| {day(v['t']) if v else 'missed'} | {day(b['t']) if b else 'missed'} "
+                               f"| {f'{v[chr(99)]/base:.2f}x' if v else '-'} | {f'+{100*v[chr(119)+chr(101)+chr(101)+chr(107)]:.0f}%' if v else '-'} "
+                               f"| {eat(a[0]) + ' ' + a[2] if a else ('none' if t0 + DAY >= logstart else 'before log')} "
+                               f"| {f'{a[1]/base:.2f}x' if a else '-'} |")
+              lines += ["", f"Runners: {len(runs)}. New signal fired on {got['vol']}, with breakout on {got['brk']}. "
+                        f"Rules alerted before the run close on {got['rule']} of {got['logged']} since the log began.", "",
+                        "## Every December signal, including false alarms", "",
+                        "| Signal | Fired | Finished | Doubled in 2 days | Reached +50% (not doubled) | Neither |",
+                        "|---|---|---|---|---|---|"]
+              for name, key in [("Watchlist + volume 2x", "vol"), ("With breakout", "brk")]:
+                  f = [(s, r) for s, rows in data.items() for r in rows if r[key] and r["t"] >= FIRST]
+                  d = [r for _, r in f if r["done"]]
+                  two = sum(r["dbl"] for r in d); half = sum(not r["dbl"] and r["up2"] >= 0.5 for r in d)
+                  lines.append(f"| {name} | {len(f)} | {len(d)} | {two} | {half} | {len(d) - two - half} |")
+              lines += ["", "Listed Gate perps only, tokenized stocks left out."]
+              out = "\n".join(lines)
+              print(out)
+              p = os.environ.get("GITHUB_STEP_SUMMARY")
+              if p: open(p, "a").write(out + "\n")
+              os.makedirs("studies", exist_ok=True)
+              open("studies/december_study.md", "w").write(out + "\n")
+
+          if __name__ == "__main__": main()
+          PY
+          python december.py
+      - name: Save results to the repo
+        run: |
+          git config user.name "study-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add studies/december_study.md
+          git commit -m "December study results" || exit 0
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash && git push && exit 0
+            sleep 10
+          done
+          exit 1
