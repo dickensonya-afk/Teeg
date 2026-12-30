@@ -1,0 +1,221 @@
+name: year-runner-study
+on:
+  workflow_dispatch:
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compare runners with similar coins
+        run: |
+          cat > study.py <<'PY'
+          import concurrent.futures as cf, json, math, os, statistics as st, time, urllib.request
+          from datetime import datetime, timezone
+
+          RUNNERS = "IRYS FIGHT AIN ONE POWER EDEN ZETA AT BIRB MEME RITUAL DOOD IOTX ORDER MANTRA EUL".split()
+          SEARCH_FROM = "2025-12-01"
+          N_CONTROLS = 10
+          DAY = 86400
+          GATE = "https://api.gateio.ws/api/v4"
+          BIN = "https://data-api.binance.vision/api/v3"
+
+          def get(url):
+              for i in range(5):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "study", "Accept": "application/json"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (400, 404):
+                          return None
+                      time.sleep(2 * (i + 1))
+                  except Exception:
+                      time.sleep(2 * (i + 1))
+              return None
+
+          def ts(d): return int(datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+          def ds(t): return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+          TODAY = int(time.time()) // DAY * DAY   # unfinished candle is dropped
+
+          def perp(sym):
+              j = get(f"{GATE}/futures/usdt/candlesticks?contract={sym}_USDT&interval=1d&limit=600") or []
+              return [dict(t=int(x["t"]), o=float(x["o"]), h=float(x["h"]), l=float(x["l"]), c=float(x["c"]),
+                           v=float(x.get("sum") or 0)) for x in j if int(x["t"]) < TODAY]
+
+          def spot(sym):
+              j = get(f"{GATE}/spot/candlesticks?currency_pair={sym}_USDT&interval=1d&limit=250") or []
+              return [dict(t=int(x[0]), v=float(x[1]), c=float(x[2]), h=float(x[3]), l=float(x[4]), o=float(x[5]))
+                      for x in j if int(x[0]) < TODAY]
+
+          def index_of(k, t):
+              for i, x in enumerate(k):
+                  if x["t"] == t: return i
+              return None
+
+          def forward(k, i):
+              return max(x["h"] for x in k[i:i+7]) / k[i-1]["c"] - 1
+
+          def find_runs(k):
+              out, i = [], 40
+              while i < len(k):
+                  base = k[i-1]["c"]
+                  if (k[i]["t"] >= ts(SEARCH_FROM) and base > 0 and k[i]["h"] >= 1.15 * base
+                          and max(x["h"] for x in k[i:i+7]) >= 2 * base
+                          and max(x["c"] for x in k[i:i+7]) >= 1.6 * base):
+                      out.append(i); i += 30
+                  else:
+                      i += 1
+              return out
+
+          def atr(k, i, n=14):
+              tr = [max(k[j]["h"] - k[j]["l"], abs(k[j]["h"] - k[j-1]["c"]), abs(k[j]["l"] - k[j-1]["c"]))
+                    for j in range(max(1, i - n + 1), i + 1)]
+              return st.mean(tr) / k[i]["c"]
+
+          def liquidity(k, i):
+              base = [x["v"] for x in k[max(0, i-40):i-10]]
+              return st.median(base) if len(base) >= 10 else None
+
+          def price_features(k, i, btc):
+              """Everything uses candles BEFORE day i (the run day)."""
+              e = i - 1
+              base = st.mean(x["v"] for x in k[max(0, i-40):i-10]) or 1
+              last10 = k[i-10:i]
+              sma = {j: st.mean(x["c"] for x in k[j-9:j+1]) for j in range(i-11, i)}
+              side = [k[j]["c"] >= sma[j] for j in range(i-11, i)]
+              coin_r, btc_r, down = k[e]["c"] / k[e-10]["c"] - 1, None, []
+              bt = {x["t"]: n for n, x in enumerate(btc)}
+              if k[e]["t"] in bt and k[e-10]["t"] in bt:
+                  btc_r = btc[bt[k[e]["t"]]]["c"] / btc[bt[k[e-10]["t"]]]["c"] - 1
+              for j in range(i-10, i):
+                  n = bt.get(k[j]["t"])
+                  if n and btc[n]["c"] < btc[n-1]["c"]:
+                      down.append(k[j]["c"] / k[j-1]["c"] - 1 - (btc[n]["c"] / btc[n-1]["c"] - 1))
+              old = k[max(0, i-100):i-10]
+              prior = max((max(x["h"] for x in old[n:n+3]) / old[n]["o"] - 1 for n in range(len(old))), default=None)
+              atrs = [atr(k, j) for j in range(max(15, i-90), i)]
+              return {
+                  "Volume, last 3d vs earlier": st.mean(x["v"] for x in k[i-3:i]) / base,
+                  "Volume, last 10d vs earlier": st.mean(x["v"] for x in last10) / base,
+                  "ATR % of price": atr(k, e) * 100,
+                  "ATR vs its recent peak": atr(k, e) / max(atrs),
+                  "10d high-low range %": (max(x["h"] for x in last10) / min(x["l"] for x in last10) - 1) * 100,
+                  "Avg distance from 10 SMA %": st.mean(abs(k[j]["c"] / sma[j] - 1) for j in range(i-10, i)) * 100,
+                  "10 SMA crosses in 10d": sum(a != b for a, b in zip(side, side[1:])),
+                  "10d return minus BTC %": None if btc_r is None else (coin_r - btc_r) * 100,
+                  "Vs BTC on BTC red days %": st.mean(down) * 100 if down else None,
+                  "Below 90d high %": (k[e]["c"] / max(x["h"] for x in k[max(0, i-90):i]) - 1) * 100,
+                  "Above 30d low %": (k[e]["c"] / min(x["l"] for x in k[max(0, i-30):i]) - 1) * 100,
+                  "Biggest earlier 3d run %": None if prior is None else prior * 100,
+              }
+
+          def taker(sym, t):
+              j = get(f"{BIN}/klines?symbol={sym}USDT&interval=1d&startTime={(t-40*DAY)*1000}&endTime={t*1000-1}&limit=40")
+              out = {"Spot taker buy share 10d %": None, "Taker share change (pts)": None}
+              if not j or len(j) < 20: return out
+              share = lambda rows: 100 * sum(float(x[10]) for x in rows) / max(1e-9, sum(float(x[7]) for x in rows))
+              out["Spot taker buy share 10d %"] = share(j[-10:])
+              out["Taker share change (pts)"] = share(j[-10:]) - share(j[:-10])
+              return out
+
+          def derivs(sym, t):
+              out = {"Avg funding 10d %": None, "Open interest change 10d %": None}
+              f = get(f"{GATE}/futures/usdt/funding_rate?contract={sym}_USDT&from={t-10*DAY}&to={t}&limit=1000") or []
+              r = [float(x["r"]) for x in f if t - 10*DAY <= int(x["t"]) < t]
+              if r: out["Avg funding 10d %"] = st.mean(r) * 100
+              s = get(f"{GATE}/futures/usdt/contract_stats?contract={sym}_USDT&interval=1d&from={t-11*DAY}&limit=12") or []
+              oi = [float(x["open_interest"]) for x in s if int(x["time"]) < t and float(x.get("open_interest") or 0) > 0]
+              if len(oi) >= 8: out["Open interest change 10d %"] = (oi[-1] / oi[0] - 1) * 100
+              return out
+
+          def sign_p(a, n):
+              if n == 0: return 1.0
+              m = min(a, n - a)
+              return min(1.0, 2 * sum(math.comb(n, i) for i in range(m + 1)) / 2 ** n)
+
+          def main():
+              contracts = get(f"{GATE}/futures/usdt/contracts") or []
+              bad = {"stocks", "indices", "forex", "commodities", "metals"}
+              syms = [c["name"][:-5] for c in contracts
+                      if c["name"].endswith("_USDT") and c.get("contract_type", "") not in bad]
+              if not syms: raise SystemExit("Gate contract list failed")
+              pool = cf.ThreadPoolExecutor(6)
+              data = dict(zip(syms, pool.map(perp, syms)))
+              failed = sum(not v for v in data.values())
+              data = {s: v for s, v in data.items() if v}
+              btc = data.get("BTC") or perp("BTC")
+              runs = sorted((k[i]["t"], s, i) for s, k in data.items() if s not in RUNNERS and s != "BTC"
+                            for i in find_runs(k))
+              print(f"coins loaded {len(data)}, failed {failed}, runs found {len(runs)}", flush=True)
+              jobs = []
+              for t, s, i in runs:
+                  liq = liquidity(data[s], i)
+                  cand = []
+                  for o, ok in data.items():
+                      if o in RUNNERS or o == s: continue
+                      n = index_of(ok, t)
+                      if n is None or n < 40 or n + 7 > len(ok) or forward(ok, n) >= 0.30: continue
+                      q = liquidity(ok, n)
+                      if q and liq: cand.append((abs(math.log(q / liq)), o, n))
+                  if len(cand) >= 8:
+                      jobs.append((t, s, i, sorted(cand)[:N_CONTROLS]))
+              need = {}
+              for t, s, i, controls in jobs:
+                  need[(s, t)] = i
+                  for _, o, n in controls: need[(o, t)] = n
+
+              def feats(key):
+                  sym, t = key
+                  return {**price_features(data[sym], need[key], btc), **taker(sym, t), **derivs(sym, t)}
+
+              done = {}
+              for n, (key, f) in enumerate(zip(need, pool.map(feats, need)), 1):
+                  done[key] = f
+                  if n % 500 == 0: print(f"measured {n} of {len(need)}", flush=True)
+              half = jobs[len(jobs) // 2][0] if jobs else 0
+              table, listed = {}, []
+              for t, s, i, controls in jobs:
+                  me = done[(s, t)]
+                  listed.append(f"| {s} | {ds(t)} | +{forward(data[s], i)*100:.0f}% |")
+                  for name, val in me.items():
+                      others = [done[(o, t)][name] for _, o, _ in controls]
+                      others = [x for x in others if x is not None]
+                      if val is None or len(others) < 6: continue
+                      pct = 100 * (sum(p < val for p in others) + 0.5 * sum(p == val for p in others)) / len(others)
+                      table.setdefault(name, []).append((pct, val, st.median(others), t >= half))
+
+              def share(rows):
+                  hi = sum(p > 50 for p, *_ in rows); lo = sum(p < 50 for p, *_ in rows)
+                  return (hi / (hi + lo) if hi + lo else 0.5), hi, lo
+
+              lines = ["# Year runner study", "",
+                       f"Runs compared: {len(jobs)} (found {len(runs)}). Coins loaded: {len(data)}, failed: {failed}. "
+                       f"Older/newer split at {ds(half)}.", "",
+                       "| Measure (10 days before) | Runs with data | Runners typical | Similar coins typical "
+                       "| Runners higher (all) | Older half | Newer half | Verdict |", "|---|---|---|---|---|---|---|---|"]
+              for name, rows in table.items():
+                  a, hi, lo = share(rows)
+                  old = [r for r in rows if not r[3]]; new = [r for r in rows if r[3]]
+                  o, n = share(old)[0], share(new)[0]
+                  enough = min(len(old), len(new)) >= 20 and sign_p(hi, hi + lo) < 0.01
+                  if enough and min(o, n) >= 0.6: verdict = "holds: higher"
+                  elif enough and max(o, n) <= 0.4: verdict = "holds: lower"
+                  elif min(len(old), len(new)) < 20: verdict = "too little data"
+                  else: verdict = "no consistent difference"
+                  pc = lambda rr, v: f"{v*100:.0f}%" if rr else "-"
+                  lines.append(f"| {name} | {len(rows)} | {st.median(r[1] for r in rows):.3g} | {st.median(r[2] for r in rows):.3g} "
+                               f"| {pc(rows, a)} | {pc(old, o)} | {pc(new, n)} | {verdict} |")
+              lines += ["", "50% means no difference. Gate perps listed today only. Ideas to test, not scanner rules.",
+                        "", "## Runners (spot-check some on your charts)", "",
+                        "| Coin | Run day | Best 7d move |", "|---|---|---|"] + listed
+              out = "\n".join(lines)
+              print(out)
+              p = os.environ.get("GITHUB_STEP_SUMMARY")
+              if p: open(p, "a").write(out + "\n")
+
+          if __name__ == "__main__": main()
+          PY
+          python study.py
