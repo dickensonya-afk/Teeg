@@ -60,6 +60,39 @@ jobs:
                           out[int(x[0]) // 1000] = (float(x[1]), float(x[2]), float(x[3]), float(x[4]))
               return out
 
+          def binance(sym, a, b):
+              """5-minute spot candles with taker buy volume: (open, high, low, close, quote volume, taker buy quote)."""
+              out = {}
+              for x0 in range(a, b, 3 * DAY):
+                  x1 = min(b, x0 + 3 * DAY) - 300
+                  j = get(f"{BIN}/klines?symbol={sym}USDT&interval=5m&startTime={x0*1000}&endTime={x1*1000}&limit=1000")
+                  if j is None and not out: return {}
+                  for x in j or []:
+                      out[int(x[0]) // 1000] = (float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[7]), float(x[10]))
+              return out
+
+          def hour_after(cd, t0):
+              k = [cd[t] for t in range(t0, t0 + HOUR, 300) if t in cd]
+              if len(k) < 10: return None
+              o, c = k[0][0], k[-1][3]
+              h, l = max(x[1] for x in k), min(x[2] for x in k)
+              return (o, h, l, c, k) if h > l else None
+
+          def reaches(cd, t0, level):
+              """(time, fill price) if price trades at the level within an hour."""
+              for t in range(t0, t0 + HOUR, 300):
+                  if t in cd and cd[t][1] >= level: return t + 300, max(level, cd[t][0])
+              return None
+
+          def flow(bn, a, b):
+              """One-sidedness (rough VPIN) and price movement per dollar between two times."""
+              k = [bn[t] for t in range(a, b, 300) if t in bn]
+              if len(k) < 0.8 * (b - a) / 300: return None
+              vol = sum(x[4] for x in k)
+              moves = [abs(x[3] / x[0] - 1) / x[4] for x in k if x[4] > 0 and x[0] > 0]
+              if vol <= 0 or not moves: return None
+              return sum(abs(2 * x[5] - x[4]) for x in k) / vol, st.median(moves)
+
           def bar(cd, b, tf):
               k = [cd[t] for t in range(b, b + tf, 300) if t in cd]
               if len(k) < max(1, tf // 600): return None
@@ -111,9 +144,16 @@ jobs:
               missing = sum(not v for v in cds.values())
               print(f"coins {len(by)}, without candles {missing}", flush=True)
 
+              with cf.ThreadPoolExecutor(6) as pool:
+                  bns = dict(zip(by, pool.map(lambda x: binance(x, start - 4 * DAY, NOW // 300 * 300), by)))
+              print(f"coins on Binance spot {sum(bool(v) for v in bns.values())}", flush=True)
+              AFTER = ["+2% within 1h", "+3% within 1h", "+5% within 1h", "Strong 1h candle", "Holds top 30% after 1h"]
+              FLOW = ["Binance: every event", "Binance: current rules", "Binance: taker buying 55%+ next hour",
+                      "Binance: one-sided flow rising", "Binance: thinner than normal"]
               names = (["Every logged event", "Current rules A/B/C", "Breaks day high next candle", "Breaks day high in 1h"]
                        + [f"Higher high+low {n}" for n in TFS] + [f"Day high 1h + higher {n}" for n in TFS]
-                       + ["Watchlist only", "Watchlist + day high 1h", "Watchlist + higher 15m", "Watchlist + higher 1h"])
+                       + ["Watchlist only", "Watchlist + day high 1h", "Watchlist + higher 15m", "Watchlist + higher 1h"]
+                       + AFTER + [f"Watchlist + {n}" for n in AFTER] + FLOW + [f"{n}, watchlist" for n in FLOW])
               picks = {n: [] for n in names}
               for s, v in by.items():
                   cd = cds[s]
@@ -140,6 +180,40 @@ jobs:
                           add("Watchlist + day high 1h", hour)
                           if hh["15m"]: add("Watchlist + higher 15m", t0)
                           if hh["1h"]: add("Watchlist + higher 1h", t0)
+                      def both(name, when, wname):
+                          add(name, when)
+                          if watch: add(wname, when)
+                      try: price = float(e["price"])
+                      except ValueError: price = 0
+                      if price > 0 and t0 in cd and abs(cd[t0][0] / price - 1) < 0.2:    # same price scale
+                          for pc in (2, 3, 5):
+                              got_in = reaches(cd, t0, price * (1 + pc / 100))
+                              if got_in:
+                                  n = f"+{pc}% within 1h"
+                                  item = (got_in[0], got_in[1])
+                                  picks[n].append((item[0], s, item[1]))
+                                  if watch: picks[f"Watchlist + {n}"].append((item[0], s, item[1]))
+                      h1 = hour_after(cd, t0)
+                      if h1:
+                          o, h, l, c, _ = h1
+                          size = h - l
+                          if c > o and (c - o) >= 0.6 * size and (h - c) < 0.4 * size:
+                              both("Strong 1h candle", t0 + HOUR, "Watchlist + Strong 1h candle")
+                          if c >= l + 0.7 * size:
+                              both("Holds top 30% after 1h", t0 + HOUR, "Watchlist + Holds top 30% after 1h")
+                      bn = bns[s]
+                      if bn and t0 in bn:
+                          both(FLOW[0], t0, f"{FLOW[0]}, watchlist")
+                          if e["rules"]: both(FLOW[1], t0, f"{FLOW[1]}, watchlist")
+                          nh = [bn[t] for t in range(t0, t0 + HOUR, 300) if t in bn]
+                          q = sum(x[4] for x in nh)
+                          if len(nh) >= 10 and q > 0 and sum(x[5] for x in nh) / q >= 0.55:
+                              both(FLOW[2], t0 + HOUR, f"{FLOW[2]}, watchlist")
+                          now, before_ = flow(bn, t0 - DAY, t0), flow(bn, t0 - 4 * DAY, t0 - DAY)
+                          if now and before_:
+                              if now[0] > before_[0]: both(FLOW[3], t0, f"{FLOW[3]}, watchlist")
+                              if before_[1] > 0 and now[1] >= 1.35 * before_[1]:
+                                  both(FLOW[4], t0, f"{FLOW[4]}, watchlist")
                       prev = e["t"]
 
               half = (first + NOW - HOLD) // 2
@@ -159,14 +233,17 @@ jobs:
                   before = during = 0
                   for s, d in RUNS:
                       close = stamp(f"2026-12-{d:02d} 00:00") + DAY
-                      if any(x == s and close - 4 * DAY <= t < close for t, x in items): before += 1
-                      elif any(x == s and close <= t < close + 2 * DAY for t, x in items): during += 1
+                      if any(x[1] == s and close - 4 * DAY <= x[0] < close for x in items): before += 1
+                      elif any(x[1] == s and close <= x[0] < close + 2 * DAY for x in items): during += 1
                   busy, got = {}, []
-                  for t, s in items:
+                  for item in items:
+                      t, s = item[0], item[1]
                       if t < busy.get(s, 0): continue
                       k = path(cds[s], t)
-                      if k: got.append((t, k)); busy[s] = t + HOLD
-                  unique = {(s, t // DAY) for t, s in items}
+                      if k:
+                          if len(item) > 2: k = [(item[2],) * 4] + k
+                          got.append((t, k)); busy[s] = t + HOLD
+                  unique = {(x[1], x[0] // DAY) for x in items}
                   if not got:
                       lines.append(f"| {name} | {len(unique)/span:.0f} | 0 | - | - | - | - | {before}/10 | {during} |")
                       continue
@@ -183,7 +260,7 @@ jobs:
                           part.append(f"{100*st.mean(r):+.1f}%" if r else "-")
                       cells.append(" / ".join(part))
                   money.append(f"| {name} | " + " | ".join(cells) + " |")
-              lines += money + ["", "Alerts a day counts each coin once a day. 19 versions and exits tried on about two weeks: "
+              lines += money + ["", "Binance rows cover only coins on Binance spot, so compare them with each other.", f"Alerts a day counts each coin once a day. {len(names)} versions tried on about two weeks: "
                                 "the best row will look better than it will be live."]
               out = "\n".join(lines)
               print(out)
