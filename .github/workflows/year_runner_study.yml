@@ -17,7 +17,7 @@ jobs:
 
           RUNNERS = "IRYS FIGHT AIN ONE POWER EDEN ZETA AT BIRB MEME RITUAL DOOD IOTX ORDER MANTRA EUL".split()
           SEARCH_FROM = "2025-12-01"
-          N_CONTROLS = 10
+          N_CONTROLS = 20
           DAY = 86400
           GATE = "https://api.gateio.ws/api/v4"
           BIN = "https://data-api.binance.vision/api/v3"
@@ -55,16 +55,16 @@ jobs:
                   if x["t"] == t: return i
               return None
 
-          def forward(k, i):
-              return max(x["h"] for x in k[i:i+7]) / k[i-1]["c"] - 1
+          def forward(k, i, days=7):
+              return max(x["h"] for x in k[i:i+days]) / k[i-1]["c"] - 1
 
           def find_runs(k):
               out, i = [], 40
               while i < len(k):
                   base = k[i-1]["c"]
                   if (k[i]["t"] >= ts(SEARCH_FROM) and base > 0 and k[i]["h"] >= 1.15 * base
-                          and max(x["h"] for x in k[i:i+7]) >= 2 * base
-                          and max(x["c"] for x in k[i:i+7]) >= 1.6 * base):
+                          and max(x["h"] for x in k[i:i+3]) >= 2 * base
+                          and max(x["c"] for x in k[i:i+3]) >= 1.6 * base):
                       out.append(i); i += 30
                   else:
                       i += 1
@@ -179,7 +179,7 @@ jobs:
               table, listed = {}, []
               for t, s, i, controls in jobs:
                   me = done[(s, t)]
-                  listed.append(f"| {s} | {ds(t)} | +{forward(data[s], i)*100:.0f}% |")
+                  listed.append(f"| {s} | {ds(t)} | +{forward(data[s], i, 3)*100:.0f}% |")
                   for name, val in me.items():
                       others = [done[(o, t)][name] for _, o, _ in controls]
                       others = [x for x in others if x is not None]
@@ -191,11 +191,18 @@ jobs:
                   hi = sum(p > 50 for p, *_ in rows); lo = sum(p < 50 for p, *_ in rows)
                   return (hi / (hi + lo) if hi + lo else 0.5), hi, lo
 
-              lines = ["# Year runner study", "",
+              # "Runners higher" from the hand-picked test (ties left out)
+              HAND = dict(zip(["Volume, last 3d vs earlier", "Volume, last 10d vs earlier", "ATR % of price",
+                               "ATR vs its recent peak", "10d high-low range %", "Avg distance from 10 SMA %",
+                               "10 SMA crosses in 10d", "10d return minus BTC %", "Vs BTC on BTC red days %",
+                               "Below 90d high %", "Above 30d low %", "Biggest earlier 3d run %", "Avg funding 10d %",
+                               "Open interest change 10d %", "Spot taker buy share 10d %", "Taker share change (pts)"],
+                              [27, 43, 46, 29, 80, 71, 43, 53, 33, 21, 64, 40, 73, 14, 14, 43]))
+              lines = ["# Year runner study (runner = +100% within 3 days)", "",
                        f"Runs compared: {len(jobs)} (found {len(runs)}). Coins loaded: {len(data)}, failed: {failed}. "
                        f"Older/newer split at {ds(half)}.", "",
                        "| Measure (10 days before) | Runs with data | Runners typical | Similar coins typical "
-                       "| Runners higher (all) | Older half | Newer half | Verdict |", "|---|---|---|---|---|---|---|---|"]
+                       "| Runners higher (all) | Older half | Newer half | Verdict | Hand-picked higher |", "|---|---|---|---|---|---|---|---|---|"]
               for name, rows in table.items():
                   a, hi, lo = share(rows)
                   old = [r for r in rows if not r[3]]; new = [r for r in rows if r[3]]
@@ -207,10 +214,10 @@ jobs:
                   else: verdict = "no consistent difference"
                   pc = lambda rr, v: f"{v*100:.0f}%" if rr else "-"
                   lines.append(f"| {name} | {len(rows)} | {st.median(r[1] for r in rows):.3g} | {st.median(r[2] for r in rows):.3g} "
-                               f"| {pc(rows, a)} | {pc(old, o)} | {pc(new, n)} | {verdict} |")
+                               f"| {pc(rows, a)} | {pc(old, o)} | {pc(new, n)} | {verdict} | {HAND[name]}% |")
               lines += ["", "50% means no difference. Gate perps listed today only. Ideas to test, not scanner rules.",
                         "", "## Runners (spot-check some on your charts)", "",
-                        "| Coin | Run day | Best 7d move |", "|---|---|---|"] + listed
+                        "| Coin | Run day | Best 3d move |", "|---|---|---|"] + listed
               out = "\n".join(lines)
               print(out)
               p = os.environ.get("GITHUB_STEP_SUMMARY")
