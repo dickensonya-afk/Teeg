@@ -1,0 +1,208 @@
+name: confirm-study
+on:
+  workflow_dispatch:
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test confirmation after each logged event
+        run: |
+          cat > confirm.py <<'PY'
+          import concurrent.futures as cf, csv, json, os, statistics as st, time, urllib.request, urllib.error
+          from datetime import datetime, timezone
+
+          DAY, HOUR = 86400, 3600
+          GATE = "https://api.gateio.ws/api/v4/futures/usdt"
+          BIN = "https://data-api.binance.vision/api/v3"
+          NOW = int(time.time()); TODAY = NOW // DAY * DAY
+          def get(url):
+              for i in range(5):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "study", "Accept": "application/json"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (400, 404): return None
+                      time.sleep(2 * (i + 1))
+                  except Exception:
+                      time.sleep(2 * (i + 1))
+              return None
+
+          HOLD = 48 * HOUR
+          EXITS = [(0.20, 0.08), (0.30, 0.12), (0.50, 0.20)]
+          COST = 0.005
+          TFS = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
+          # December runs that doubled within 2 days: coin, date of the daily close the run started from
+          RUNS = [("FRAX", 13), ("O", 13), ("CLO", 14), ("SKYAI", 18), ("HOME", 19), ("DIA", 21),
+                  ("PAPER", 24), ("MAGMA", 25), ("CLO", 27), ("BANANA", 28)]
+
+          def stamp(x):
+              return int(datetime.strptime(x, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp())
+
+          def candles(sym, a, b):
+              out = {}
+              for x0 in range(a, b, 6 * DAY):
+                  x1 = min(b, x0 + 6 * DAY) - 300
+                  for x in get(f"{GATE}/candlesticks?contract={sym}_USDT&interval=5m&from={x0}&to={x1}") or []:
+                      out[int(x["t"])] = (float(x["o"]), float(x["h"]), float(x["l"]), float(x["c"]))
+              if not out:                                  # no Gate perp: try Binance spot
+                  for x0 in range(a, b, 3 * DAY):
+                      x1 = min(b, x0 + 3 * DAY) - 300
+                      j = get(f"{BIN}/klines?symbol={sym}USDT&interval=5m&startTime={x0*1000}&endTime={x1*1000}&limit=1000")
+                      for x in j or []:
+                          out[int(x[0]) // 1000] = (float(x[1]), float(x[2]), float(x[3]), float(x[4]))
+              return out
+
+          def bar(cd, b, tf):
+              k = [cd[t] for t in range(b, b + tf, 300) if t in cd]
+              if len(k) < max(1, tf // 600): return None
+              return max(x[1] for x in k), min(x[2] for x in k)
+
+          def higher(cd, prev, t0, tf):
+              """Latest closed candle vs the candle holding the previous log."""
+              if prev is None or t0 - prev > DAY: return False
+              bp, bl = prev // tf * tf, t0 // tf * tf - tf
+              if bl <= bp: return False
+              old, new = bar(cd, bp, tf), bar(cd, bl, tf)
+              return bool(old and new and new[0] > old[0] and new[1] > old[1])
+
+          def breaks_high(cd, t0, steps):
+              """Entry time after price takes out the day's high, or None."""
+              seen = [cd[t][1] for t in range(t0 // DAY * DAY, t0, 300) if t in cd]
+              if not seen: return None
+              top = max(seen)
+              for n in range(steps):
+                  t = t0 + n * 300
+                  if t in cd and cd[t][1] > top: return t + 300
+              return None
+
+          def path(cd, e):
+              if e is None or e + HOLD > NOW or e not in cd: return None
+              k = [cd[t] for t in range(e, e + HOLD, 300) if t in cd]
+              return k if len(k) >= 0.9 * HOLD / 300 else None
+
+          def trade(k, tp, sl):
+              e = k[0][0]
+              for o, h, l, c in k:
+                  if l <= e * (1 - sl): return min(-sl, o / e - 1) - COST
+                  if h >= e * (1 + tp): return tp - COST
+              return k[-1][3] / e - 1 - COST
+
+          def main():
+              rows = sorted(csv.DictReader(open("live/events.csv")), key=lambda e: e["ts_utc"])
+              for e in rows:
+                  e["sym"] = e["sym"].replace("_USDT", "")
+                  e["t"] = stamp(e["ts_utc"])
+                  e["t0"] = ((e["t"] + 300) // 300 + 1) * 300      # first 5-minute open after the scan is known
+              first, last = rows[0]["t"], rows[-1]["t"]
+              by = {}
+              for e in rows:
+                  by.setdefault(e["sym"], []).append(e)
+              start = first // DAY * DAY
+              with cf.ThreadPoolExecutor(6) as pool:
+                  cds = dict(zip(by, pool.map(lambda s: candles(s, start, NOW // 300 * 300), by)))
+              missing = sum(not v for v in cds.values())
+              print(f"coins {len(by)}, without candles {missing}", flush=True)
+
+              names = (["Every logged event", "Current rules A/B/C", "Breaks day high next candle", "Breaks day high in 1h"]
+                       + [f"Higher high+low {n}" for n in TFS] + [f"Day high 1h + higher {n}" for n in TFS]
+                       + ["Watchlist only", "Watchlist + day high 1h", "Watchlist + higher 15m", "Watchlist + higher 1h"])
+              picks = {n: [] for n in names}
+              for s, v in by.items():
+                  cd = cds[s]
+                  if not cd: continue
+                  prev = None
+                  for e in v:
+                      t0 = e["t0"]
+                      hh = {n: higher(cd, prev, t0, tf) for n, tf in TFS.items()}
+                      nxt, hour = breaks_high(cd, t0, 1), breaks_high(cd, t0, 12)
+                      try: watch = e["prev50"] == "1" and float(e["adr14"]) >= 10
+                      except ValueError: watch = False
+                      def add(name, when):
+                          if when: picks[name].append((when, s))
+                      add("Every logged event", t0)
+                      if e["rules"]: add("Current rules A/B/C", t0)
+                      add("Breaks day high next candle", nxt)
+                      add("Breaks day high in 1h", hour)
+                      for n in TFS:
+                          if hh[n]:
+                              add(f"Higher high+low {n}", t0)
+                              add(f"Day high 1h + higher {n}", hour)
+                      if watch:
+                          add("Watchlist only", t0)
+                          add("Watchlist + day high 1h", hour)
+                          if hh["15m"]: add("Watchlist + higher 15m", t0)
+                          if hh["1h"]: add("Watchlist + higher 1h", t0)
+                      prev = e["t"]
+
+              half = (first + NOW - HOLD) // 2
+              span = max(1.0, (last - first) / DAY)
+              day = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%d %b")
+              lines = ["# Confirmation study", "",
+                       f"Log {day(first)} to {day(last)}; older/newer split {day(half)}. Entry at a 5-minute open, "
+                       f"hold up to 48 hours, 0.5% cost. One open trade per coin. Coins without candles: {missing}.", "",
+                       "## What price did", "",
+                       "| Version | Alerts a day | Trades | Ever +30% | Ever +50% | Ever +100% | Typical worst "
+                       "| Runs flagged before the move | Only during it |", "|---|---|---|---|---|---|---|---|---|"]
+              money = ["", "## Average result per trade after costs (older half / newer half)", "",
+                       "| Version | " + " | ".join(f"+{a*100:.0f}% / -{b*100:.0f}%" for a, b in EXITS) + " |",
+                       "|---|" + "---|" * len(EXITS)]
+              for name in names:
+                  items = sorted(picks[name])
+                  before = during = 0
+                  for s, d in RUNS:
+                      close = stamp(f"2026-12-{d:02d} 00:00") + DAY
+                      if any(x == s and close - 4 * DAY <= t < close for t, x in items): before += 1
+                      elif any(x == s and close <= t < close + 2 * DAY for t, x in items): during += 1
+                  busy, got = {}, []
+                  for t, s in items:
+                      if t < busy.get(s, 0): continue
+                      k = path(cds[s], t)
+                      if k: got.append((t, k)); busy[s] = t + HOLD
+                  unique = {(s, t // DAY) for t, s in items}
+                  if not got:
+                      lines.append(f"| {name} | {len(unique)/span:.0f} | 0 | - | - | - | - | {before}/10 | {during} |")
+                      continue
+                  up = [max(c[1] for c in k) / k[0][0] - 1 for _, k in got]
+                  dn = [min(c[2] for c in k) / k[0][0] - 1 for _, k in got]
+                  share = lambda v: f"{100 * sum(u >= v for u in up) / len(up):.1f}%"
+                  lines.append(f"| {name} | {len(unique)/span:.0f} | {len(got)} | {share(0.3)} | {share(0.5)} | {share(1.0)} "
+                               f"| {100*st.median(dn):.0f}% | {before}/10 | {during} |")
+                  cells = []
+                  for tp, sl in EXITS:
+                      part = []
+                      for newer in (False, True):
+                          r = [trade(k, tp, sl) for t, k in got if (t >= half) == newer]
+                          part.append(f"{100*st.mean(r):+.1f}%" if r else "-")
+                      cells.append(" / ".join(part))
+                  money.append(f"| {name} | " + " | ".join(cells) + " |")
+              lines += money + ["", "Alerts a day counts each coin once a day. 19 versions and exits tried on about two weeks: "
+                                "the best row will look better than it will be live."]
+              out = "\n".join(lines)
+              print(out)
+              p = os.environ.get("GITHUB_STEP_SUMMARY")
+              if p: open(p, "a").write(out + "\n")
+              os.makedirs("studies", exist_ok=True)
+              open("studies/confirm_study.md", "w").write(out + "\n")
+
+          if __name__ == "__main__": main()
+          PY
+          python confirm.py
+      - name: Save results to the repo
+        run: |
+          git config user.name "study-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add studies/confirm_study.md
+          git commit -m "Confirmation study results" || exit 0
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash && git push && exit 0
+            sleep 10
+          done
+          exit 1
