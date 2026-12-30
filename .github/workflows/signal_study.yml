@@ -1,0 +1,176 @@
+name: signal-study
+on:
+  workflow_dispatch:
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test early signals
+        run: |
+          cat > signal.py <<'PY'
+          import concurrent.futures as cf, json, os, statistics as st, time, urllib.request, urllib.error
+          from datetime import datetime, timezone
+
+          DAY = 86400
+          GATE = "https://api.gateio.ws/api/v4/futures/usdt"
+          TODAY = int(time.time()) // DAY * DAY            # unfinished candle is dropped
+          START = int(datetime(2025, 12, 1, tzinfo=timezone.utc).timestamp())
+
+          def get(url):
+              for i in range(5):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "study", "Accept": "application/json"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (400, 404): return None
+                      time.sleep(2 * (i + 1))
+                  except Exception:
+                      time.sleep(2 * (i + 1))
+              return None
+
+          def load(sym):
+              j = get(f"{GATE}/candlesticks?contract={sym}_USDT&interval=1d&limit=600") or []
+              k = [dict(t=int(x["t"]), o=float(x["o"]), h=float(x["h"]), l=float(x["l"]), c=float(x["c"]),
+                        v=float(x.get("sum") or 0)) for x in j if int(x["t"]) < TODAY]
+              if len(k) < 45: return k, {}, {}
+              oi, fund = {}, {}
+              for a in range(START - 10 * DAY, TODAY, 100 * DAY):
+                  for x in get(f"{GATE}/contract_stats?contract={sym}_USDT&interval=1d&from={a}&limit=100") or []:
+                      if float(x.get("open_interest") or 0) > 0:
+                          oi[int(x["time"]) // DAY * DAY] = float(x["open_interest"])
+              for a in range(START - 10 * DAY, TODAY, 30 * DAY):
+                  seen = get(f"{GATE}/funding_rate?contract={sym}_USDT&from={a}&to={a + 30 * DAY - 1}&limit=1000") or []
+                  for x in seen:
+                      fund.setdefault(int(x["t"]) // DAY * DAY, []).append(float(x["r"]))
+              return k, oi, fund
+
+          def days(k, oi, fund):
+              """One row per coin-day. Signals use data up to that day's close only."""
+              out = []
+              for i in range(40, len(k) - 2):
+                  d = k[i]
+                  if d["t"] < START or d["c"] <= 0: continue
+                  old = k[max(0, i - 99):i - 2]
+                  prior = max(max(x["h"] for x in old[n:n+3]) / old[n]["o"] - 1 for n in range(len(old)) if old[n]["o"] > 0)
+                  adr = st.mean(x["h"] / x["l"] - 1 for x in k[i-13:i+1] if x["l"] > 0)
+                  rng = max(x["h"] for x in k[i-9:i+1]) / max(1e-12, min(x["l"] for x in k[i-9:i+1])) - 1
+                  sma = st.mean(x["c"] for x in k[i-9:i+1]); psma = st.mean(x["c"] for x in k[i-10:i])
+                  vbase = st.mean(x["v"] for x in k[i-30:i])
+                  t = d["t"]
+                  s = {"prev": prior >= 0.5, "adr": adr >= 0.10, "range": rng >= 0.40,
+                       "vol": vbase > 0 and d["v"] >= 2 * vbase,
+                       "sma": k[i-1]["c"] < psma and d["c"] > sma,
+                       "brk": d["c"] > max(x["h"] for x in k[i-10:i]),
+                       "oiup": None, "oidown": None, "fneg": None}
+                  if t in oi and t - 3 * DAY in oi:
+                      ch = oi[t] / oi[t - 3 * DAY] - 1
+                      s["oiup"], s["oidown"] = ch >= 0.20, ch <= -0.10
+                  rates = [r for n in range(3) for r in fund.get(t - n * DAY, [])]
+                  if rates: s["fneg"] = st.mean(rates) < 0
+                  nxt = k[i+1:i+3]
+                  up = max(x["h"] for x in nxt) / d["c"]
+                  close = max(x["c"] for x in nxt) / d["c"]
+                  out.append((t, s, up >= 2 and close >= 1.6, up >= 1.5, min(x["l"] for x in nxt) / d["c"] - 1))
+              return out
+
+          W = ["prev", "adr", "range"]
+          TESTS = [("Previous run (50%+ in 3 days)", ["prev"]), ("Daily range 10%+", ["adr"]),
+                   ("10-day range 40%+", ["range"]), ("Watchlist = all three above", W),
+                   ("Volume 2x", ["vol"]), ("Reclaims 10 SMA", ["sma"]), ("Breaks 10-day high", ["brk"]),
+                   ("Open interest +20% in 3d", ["oiup"]), ("Open interest -10% in 3d", ["oidown"]),
+                   ("Funding negative 3d", ["fneg"]),
+                   ("Watchlist + volume 2x", W + ["vol"]), ("Watchlist + reclaims 10 SMA", W + ["sma"]),
+                   ("Watchlist + breaks 10-day high", W + ["brk"]), ("Watchlist + open interest up", W + ["oiup"]),
+                   ("Watchlist + open interest down", W + ["oidown"]), ("Watchlist + funding negative", W + ["fneg"]),
+                   ("Watchlist + volume 2x + breakout", W + ["vol", "brk"])]
+
+          def main():
+              contracts = get(f"{GATE}/contracts") or []
+              bad = {"stocks", "indices", "forex", "commodities", "metals"}
+              syms = [c["name"][:-5] for c in contracts if c["name"].endswith("_USDT")
+                      and c.get("contract_type", "") not in bad and c["name"] != "BTC_USDT"]
+              if not syms: raise SystemExit("Gate contract list failed")
+              rows = {}
+              with cf.ThreadPoolExecutor(6) as pool:
+                  for n, (s, data) in enumerate(zip(syms, pool.map(load, syms)), 1):
+                      r = days(*data) if len(data[0]) >= 45 else []
+                      if r: rows[s] = r
+                      if n % 100 == 0: print(f"loaded {n} of {len(syms)}", flush=True)
+              dates = sorted(x[0] for r in rows.values() for x in r)
+              if not dates: raise SystemExit("No data")
+              half, ndays = dates[len(dates) // 2], (dates[-1] - dates[0]) // DAY + 1
+              runs = {}                      # a run = doubling days of one coin, no more than 10 days apart
+              for s, r in rows.items():
+                  last = None
+                  for t, _, dbl, _, _ in r:
+                      if not dbl: continue
+                      if last is None or t - last > 10 * DAY: runs[(s, t)] = {t}; key = (s, t)
+                      else: runs[key].add(t)
+                      last = t
+              lines = ["# Signal study (runner = doubles within 2 days of the signal day's close)", "",
+                       f"Coins: {len(rows)}. Coin-days: {len(dates)}. Runs: {len(runs)}. "
+                       f"Older/newer split at {datetime.fromtimestamp(half, timezone.utc):%Y-%m-%d}.", "",
+                       "| Signal | Alerts a day | Doubled, per 100 alerts | Random day, per 100 | Times better: older | newer "
+                       "| Runs caught | +50% per 100 alerts | Typical worst 2-day drop | Verdict |",
+                       "|---|---|---|---|---|---|---|---|---|---|"]
+              for label, need in TESTS:
+                  have, fire, caught, possible = [], [], 0, 0
+                  for s, r in rows.items():
+                      for x in r:
+                          if any(x[1][n] is None for n in need): continue
+                          have.append(x)
+                          if all(x[1][n] for n in need): fire.append((s,) + x)
+                  if not fire:
+                      lines.append(f"| {label} | 0 | - | - | - | - | - | - | - | no data or never fired |"); continue
+                  hit = {(f[0], f[1]) for f in fire}
+                  known = {(s, x[0]) for s, r in rows.items() for x in r if all(x[1][n] is not None for n in need)}
+                  for (s, _), ts_ in runs.items():
+                      if not any((s, t) in known for t in ts_): continue
+                      possible += 1
+                      caught += any((s, t) in hit for t in ts_)
+                  rate = lambda v, j: sum(x[j] for x in v) / len(v) if v else 0
+                  lift, hits = [], []
+                  for newer in (False, True):
+                      b = [x for x in have if (x[0] >= half) == newer]
+                      f = [x[1:] for x in fire if (x[1] >= half) == newer]
+                      hits.append(sum(x[2] for x in f))
+                      lift.append(rate(f, 2) / rate(b, 2) if f and rate(b, 2) else None)
+                  if min(hits) < 5: verdict = "too few hits to judge"
+                  elif min(lift) >= 2: verdict = "beats random"
+                  else: verdict = "not reliably better"
+                  lf = lambda v: "-" if v is None else f"{v:.1f}x"
+                  plain = [x[1:] for x in fire]
+                  lines.append(f"| {label} | {len(fire)/ndays:.1f} | {100*rate(plain, 2):.2f} | {100*rate(have, 2):.2f} "
+                               f"| {lf(lift[0])} | {lf(lift[1])} | {caught}/{possible} | {100*rate(plain, 3):.1f} "
+                               f"| {100*st.median(x[4] for x in plain):.0f}% | {verdict} |")
+              lines += ["", "Daily closes only. Listed Gate perps only. Fees and slippage not counted.",
+                        "Watchlist limits came from the same year of data, so live results will likely be weaker."]
+              out = "\n".join(lines)
+              print(out)
+              p = os.environ.get("GITHUB_STEP_SUMMARY")
+              if p: open(p, "a").write(out + "\n")
+              os.makedirs("studies", exist_ok=True)
+              open("studies/signal_study.md", "w").write(out + "\n")
+
+          if __name__ == "__main__": main()
+          PY
+          python signal.py
+      - name: Save results to the repo
+        run: |
+          git config user.name "study-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add studies/signal_study.md
+          git commit -m "Signal study results" || exit 0
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash && git push && exit 0
+            sleep 10
+          done
+          exit 1
